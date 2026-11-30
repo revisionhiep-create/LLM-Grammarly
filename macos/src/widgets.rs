@@ -570,6 +570,7 @@ pub fn segmented_tabs(
     clicked
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn status_pill(
     ui: &mut egui::Ui,
     theme: &ThemeColors,
@@ -577,7 +578,9 @@ pub fn status_pill(
     label: &str,
     pulsing: bool,
     ready_glow: bool,
-) {
+    clickable: bool,
+    tooltip: &str,
+) -> egui::Response {
     let halo_alpha = if pulsing {
         ui.ctx().request_repaint();
         let t = ui.input(|i| i.time) as f32;
@@ -588,29 +591,133 @@ pub fn status_pill(
         0.0
     };
 
-    egui::Frame::new()
-        .fill(theme.bg_card)
-        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                if halo_alpha > 1.0 {
-                    let halo = egui::Color32::from_rgba_unmultiplied(
-                        dot_color.r(),
-                        dot_color.g(),
-                        dot_color.b(),
-                        halo_alpha as u8,
-                    );
-                    ui.painter().circle_filled(rect.center(), 5.8, halo);
-                }
-                ui.painter().circle_filled(rect.center(), 3.8, dot_color);
-                ui.label(text_semibold(label, 12.0, theme.text_primary));
-            });
-        });
+    let galley = egui::WidgetText::from(text_semibold(label, 12.0, theme.text_primary)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        200.0,
+        egui::TextStyle::Button,
+    );
+    let pad_x = 10.0;
+    let dot_w = 10.0;
+    let gap = 6.0;
+    let width = pad_x * 2.0 + dot_w + gap + galley.size().x;
+    let height = 26.0;
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    if clickable {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    let fill = if clickable && response.is_pointer_button_down_on() {
+        theme.bg_callout_active
+    } else if clickable && response.hovered() {
+        theme.btn_sec_bg
+    } else {
+        theme.bg_card
+    };
+    let border = if clickable && response.hovered() {
+        theme.border_med
+    } else {
+        theme.border_subtle
+    };
+
+    let radius = egui::CornerRadius::same(13);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let dot_center = egui::pos2(rect.left() + pad_x + dot_w * 0.5, rect.center().y);
+    if halo_alpha > 1.0 {
+        let halo = egui::Color32::from_rgba_unmultiplied(
+            dot_color.r(),
+            dot_color.g(),
+            dot_color.b(),
+            halo_alpha as u8,
+        );
+        painter.circle_filled(dot_center, 5.8, halo);
+    }
+    painter.circle_filled(dot_center, 3.8, dot_color);
+
+    let text_pos = egui::pos2(
+        rect.left() + pad_x + dot_w + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, theme.text_primary);
+
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
+pub fn settings_gear_button(
+    ui: &mut egui::Ui,
+    is_open: bool,
+    theme: &ThemeColors,
+) -> egui::Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Settings (Hotkeys, Options, Models, Ignore Words)");
+
+    let fill = if is_open {
+        theme.accent_soft
+    } else if response.is_pointer_button_down_on() {
+        theme.bg_callout_active
+    } else if response.hovered() {
+        theme.btn_sec_bg
+    } else {
+        theme.bg_card
+    };
+    let border = if is_open {
+        theme.accent_border
+    } else if response.hovered() {
+        theme.border_med
+    } else {
+        theme.border_subtle
+    };
+
+    let radius = egui::CornerRadius::same(13);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_col = if is_open {
+        theme.accent_fill
+    } else if response.hovered() {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
+    let c = rect.center();
+    painter.circle_stroke(c, 4.3, egui::Stroke::new(1.7_f32, icon_col));
+    painter.circle_stroke(c, 1.8, egui::Stroke::new(1.2_f32, icon_col));
+    let tooth_stroke = egui::Stroke::new(1.7_f32, icon_col);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (s, cs) = angle.sin_cos();
+        let p0 = egui::pos2(c.x + cs * 4.5, c.y + s * 4.5);
+        let p1 = egui::pos2(c.x + cs * 6.8, c.y + s * 6.8);
+        painter.line_segment([p0, p1], tooth_stroke);
+    }
+
+    response
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
@@ -1226,6 +1333,7 @@ pub fn secondary_button(
     .inner
 }
 
+#[allow(dead_code)]
 pub fn collapsible_section_header(
     ui: &mut egui::Ui,
     theme: &ThemeColors,
@@ -1414,7 +1522,17 @@ mod tests {
                     &["Live Fix", "Review Docs", "Ignore Words"],
                     0,
                 );
-                status_pill(ui, &theme, theme.dot_ready, "Ready", false, true);
+                let _ = status_pill(
+                    ui,
+                    &theme,
+                    theme.dot_ready,
+                    "Ready",
+                    false,
+                    true,
+                    true,
+                    "Click to unload",
+                );
+                let _ = settings_gear_button(ui, false, &theme);
                 let sw_rect = inline_switch_row(
                     ui,
                     &theme,

@@ -9,7 +9,8 @@ use crate::config::{
     local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
     DiffPopupDismiss, HotkeyBinding,
 };
-use crate::diff_popup::DiffPopupHandle;
+use crate::diff_popup::{build_paragraph_diffs, DiffPopupHandle};
+use crate::doc_review::DiffOp;
 use crate::downloader::{download_model, DownloadProgress};
 use crate::hotkey::{HotkeyController, HotkeyEvent};
 use crate::llm::{LlmHandle, LoadInfo};
@@ -50,6 +51,16 @@ impl AppPhase {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LastFixDiff {
+    pub original: String,
+    pub fixed: String,
+    pub change_count: usize,
+    pub elapsed_ms: u128,
+    pub paragraphs: Vec<(usize, Vec<DiffOp>, usize)>,
+    pub total_paragraphs: usize,
+}
+
 pub struct SharedState {
     pub phase: AppPhase,
     pub error: Option<String>,
@@ -63,6 +74,8 @@ pub struct SharedState {
     pub toggle_power_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub toggle_highlight_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub highlight_sync: Option<bool>,
+    pub last_fix: Option<LastFixDiff>,
+    pub open_last_fix_panel: bool,
 }
 
 impl Default for SharedState {
@@ -80,6 +93,8 @@ impl Default for SharedState {
             toggle_power_hotkey_revert: None,
             toggle_highlight_hotkey_revert: None,
             highlight_sync: None,
+            last_fix: None,
+            open_last_fix_panel: false,
         }
     }
 }
@@ -94,6 +109,7 @@ pub enum CtrlCmd {
     UpdateTogglePowerHotkey(Option<HotkeyBinding>),
     UpdateToggleHighlightHotkey(Option<HotkeyBinding>),
     ShowWindow,
+    OpenLastFixDiff,
     Quit,
     DownloadProgress {
         progress: DownloadProgress,
@@ -151,7 +167,12 @@ pub fn controller_loop(
     shell: Option<ShellBridge>,
     ctx: egui::Context,
 ) {
-    let mut diff_popup = DiffPopupHandle::new();
+    let tx_expand = tx.clone();
+    let ctx_expand = ctx.clone();
+    let mut diff_popup = DiffPopupHandle::new(Arc::new(move || {
+        let _ = tx_expand.send(CtrlCmd::OpenLastFixDiff);
+        ctx_expand.request_repaint();
+    }));
     let mut registered_hotkey = *shared_hotkey.lock().unwrap();
     let mut registered_power_hotkey = initial_power_hotkey;
     if let Some(hk) = initial_power_hotkey {
@@ -745,18 +766,33 @@ pub fn controller_loop(
                     if updated {
                         sync_shell(true, false, Some(TaskbarProgress::None));
                     }
-                    if changed && shared_show_diff_popup.load(Ordering::Relaxed) {
+                    let show_popup = shared_show_diff_popup.load(Ordering::Relaxed);
+                    if changed {
                         if let (Some(orig), Some(fix)) = (original, fixed) {
-                            let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
-                                shared_diff_popup_dismiss.load(Ordering::Relaxed),
-                            );
-                            diff_popup.show(
-                                orig,
-                                fix,
-                                shared_dark_mode.load(Ordering::Relaxed),
-                                source_window,
-                                dismiss_mode,
-                            );
+                            let (paragraphs, total_paragraphs, change_count) =
+                                build_paragraph_diffs(&orig, &fix);
+                            if !paragraphs.is_empty() {
+                                state.lock().unwrap().last_fix = Some(LastFixDiff {
+                                    original: orig.clone(),
+                                    fixed: fix.clone(),
+                                    change_count,
+                                    elapsed_ms,
+                                    paragraphs,
+                                    total_paragraphs,
+                                });
+                            }
+                            if show_popup {
+                                let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
+                                    shared_diff_popup_dismiss.load(Ordering::Relaxed),
+                                );
+                                diff_popup.show(
+                                    orig,
+                                    fix,
+                                    shared_dark_mode.load(Ordering::Relaxed),
+                                    source_window,
+                                    dismiss_mode,
+                                );
+                            }
                         }
                     }
                 }
@@ -937,6 +973,13 @@ pub fn controller_loop(
                 if let Some(sh) = shell.as_ref() {
                     sh.show_window();
                 }
+            }
+            CtrlCmd::OpenLastFixDiff => {
+                state.lock().unwrap().open_last_fix_panel = true;
+                if let Some(sh) = shell.as_ref() {
+                    sh.show_window();
+                }
+                ctx.request_repaint();
             }
             CtrlCmd::Quit => {
                 {

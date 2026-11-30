@@ -19,7 +19,9 @@ use crate::config::{
     supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState,
     DIFF_POPUP_DISMISS_OPTIONS, MODEL_PRESETS,
 };
-use crate::controller::{controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, SharedState};
+use crate::controller::{
+    controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, LastFixDiff, SharedState,
+};
 use crate::doc_review::{
     length_deviation_pct, save_document, save_document_as, spawn_review_worker, DiffOp, DocFormat,
     DocWorkerEvent, LoadedDocument, ReviewDecision, ReviewScope,
@@ -33,12 +35,12 @@ use crate::taskbar::{
     save_document_dialog, set_window_dark_titlebar, ShellBridge, ShellCommand, TaskbarProgress,
 };
 use crate::widgets::{
-    apply_theme_visuals, card_frame, chip_button, collapsible_section_header,
-    draw_neutral_progress_bar, font_regular, font_semibold, format_bytes, format_eta,
-    format_speed, hairline_divider, heading_with_subtitle, inline_switch_row, install_fonts,
-    power_switch_row, primary_button, render_hotkey_row, secondary_button, section_overline,
-    segmented_tabs, shorten_middle, status_pill, text_bold, text_regular, text_semibold,
-    theme_switch, HotkeyRowAction, ThemeColors,
+    apply_theme_visuals, card_frame, chip_button, draw_neutral_progress_bar, font_regular,
+    font_semibold, format_bytes, format_eta, format_speed, hairline_divider,
+    heading_with_subtitle, inline_switch_row, install_fonts, power_switch_row, primary_button,
+    render_hotkey_row, secondary_button, section_overline, segmented_tabs, settings_gear_button,
+    shorten_middle, status_pill, text_bold, text_regular, text_semibold, theme_switch,
+    HotkeyRowAction, ThemeColors,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +48,14 @@ enum ActiveTab {
     #[default]
     LiveFix,
     ReviewDocs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    General,
+    Hotkeys,
+    Models,
     IgnoreWords,
 }
 
@@ -322,7 +332,9 @@ pub struct KeyboardLlmApp {
     recording_hotkey: Option<HotkeyTarget>,
     hotkey_hint: Option<String>,
     browsing_folder: Arc<AtomicBool>,
-    model_settings_open: bool,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    last_fix_copied: Option<(&'static str, Instant)>,
     active_tab: ActiveTab,
     doc_state: DocReviewUiState,
     ignore_state: IgnoreWordsUiState,
@@ -521,7 +533,9 @@ impl KeyboardLlmApp {
             recording_hotkey: None,
             hotkey_hint: None,
             browsing_folder: Arc::new(AtomicBool::new(false)),
-            model_settings_open: false,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            last_fix_copied: None,
             active_tab: ActiveTab::LiveFix,
             doc_state,
             ignore_state: IgnoreWordsUiState::default(),
@@ -2587,6 +2601,943 @@ impl KeyboardLlmApp {
                 });
             });
     }
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.ignore_state.confirm_clear_all = false;
+        if self.recording_hotkey.is_some() {
+            self.recording_hotkey = None;
+            self.shared_recording.store(false, Ordering::Relaxed);
+            self.hotkey_hint = None;
+        }
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
+    fn trigger_turn_on(&mut self) {
+        let url = self.url_input.clone();
+        if let Ok(norm) = normalize_model_url(&url) {
+            self.url_input = norm.clone();
+            self.config.model_url = norm.clone();
+            *self.shared_url.lock().unwrap() = norm;
+            self.save_current_config();
+        } else {
+            self.flush_dirty_config(true);
+        }
+        let dir = self.current_storage_dir();
+        let _ = self.ctrl_tx.send(CtrlCmd::TurnOn(
+            self.url_input.clone(),
+            dir,
+            self.config.compute_mode,
+        ));
+    }
+
+    fn render_error_banner(&self, ui: &mut egui::Ui, theme: &ThemeColors, err_msg: &str) {
+        egui::Frame::new()
+            .fill(theme.error_bg)
+            .stroke(egui::Stroke::new(1.0_f32, theme.error_border))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(text_semibold(err_msg, 12.0, theme.error_text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            self.state.lock().unwrap().error = None;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_last_fix_diff_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &ThemeColors,
+        last_fix: Option<&LastFixDiff>,
+        is_on: bool,
+        cached_model: bool,
+    ) {
+        let avail_outer = (ui.available_height() - 30.0).max(0.0);
+        let card_inner_min = (avail_outer - 26.0).max(44.0);
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(card_inner_min);
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+
+            let active_copy = self
+                .last_fix_copied
+                .filter(|(_, at)| at.elapsed() < Duration::from_millis(1200))
+                .map(|(tag, _)| tag);
+            if active_copy.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(text_bold("Last Fix Diff", 14.5, theme.text_primary));
+                if let Some(lf) = last_fix {
+                    let fix_lbl = if lf.change_count == 1 {
+                        "1 fix".to_string()
+                    } else {
+                        format!("{} fixes", lf.change_count)
+                    };
+                    let secs = (lf.elapsed_ms as f64) / 1000.0;
+                    let summary = if lf.total_paragraphs > 1 {
+                        format!(
+                            "{fix_lbl} · {}/{} paragraphs",
+                            lf.paragraphs.len(),
+                            lf.total_paragraphs
+                        )
+                    } else {
+                        format!("{fix_lbl} · {secs:.2}s")
+                    };
+                    ui.label(text_regular(summary, 11.5, theme.text_muted));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                egui::Button::new(text_regular("Clear", 11.5, theme.text_muted))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.state.lock().unwrap().last_fix = None;
+                            self.last_fix_copied = None;
+                        }
+
+                        let fixed_lbl = if active_copy == Some("fixed") {
+                            "Copied!"
+                        } else {
+                            "Copy fixed"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(text_semibold(
+                                    fixed_lbl,
+                                    11.0,
+                                    theme.text_primary,
+                                ))
+                                .fill(theme.btn_sec_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(72.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.copy_text(lf.fixed.clone());
+                            self.last_fix_copied = Some(("fixed", Instant::now()));
+                        }
+
+                        let orig_lbl = if active_copy == Some("orig") {
+                            "Copied!"
+                        } else {
+                            "Copy original"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(text_semibold(
+                                    orig_lbl,
+                                    11.0,
+                                    theme.text_primary,
+                                ))
+                                .fill(theme.btn_sec_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(86.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.copy_text(lf.original.clone());
+                            self.last_fix_copied = Some(("orig", Instant::now()));
+                        }
+                    });
+                }
+            });
+
+            hairline_divider(ui, theme);
+
+            let scroll_h = ui.available_height().max(26.0);
+            ui.allocate_ui(egui::vec2(ui.available_width(), scroll_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("last_fix_diff_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        if let Some(lf) = last_fix {
+                            for (para_num, ops, _) in &lf.paragraphs {
+                                egui::Frame::new()
+                                    .fill(theme.bg_callout)
+                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                    .corner_radius(egui::CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(9))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        if lf.total_paragraphs > 1 {
+                                            ui.label(text_semibold(
+                                                format!(
+                                                    "Paragraph {para_num} of {}",
+                                                    lf.total_paragraphs
+                                                ),
+                                                11.0,
+                                                theme.text_muted,
+                                            ));
+                                        }
+                                        ui.label(build_inline_diff_job(ops, theme));
+                                    });
+                            }
+                        } else {
+                            let hint = if is_on {
+                                format!(
+                                    "Press {} in any app to fix your text — your full word diff will appear here.",
+                                    self.config.hotkey.display_label()
+                                )
+                            } else if cached_model {
+                                format!(
+                                    "Click Off in the top-right to load the model into memory, then press {} in any app.",
+                                    self.config.hotkey.display_label()
+                                )
+                            } else {
+                                "Download a model above to start fixing text — your word diff will appear here.".to_string()
+                            };
+                            ui.add_space(6.0);
+                            ui.label(text_regular(hint, 12.0, theme.text_muted));
+                        }
+                    });
+            });
+        });
+    }
+
+    fn render_settings_general(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &ThemeColors,
+        phase: &AppPhase,
+        error: Option<&str>,
+        cached_size: Option<u64>,
+        part_size: Option<u64>,
+        doc_busy: bool,
+    ) {
+        // 1. Model Power & Memory Card
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            section_overline(ui, theme, "MODEL MEMORY");
+
+            match phase {
+                AppPhase::Off => {
+                    let switch_label = if cached_size.is_some() {
+                        "Load Model & Turn On"
+                    } else if part_size.is_some() {
+                        "Resume Download & Load"
+                    } else {
+                        "Download Model & Load"
+                    };
+                    if power_switch_row(ui, theme, switch_label, false, true, false).clicked() {
+                        self.trigger_turn_on();
+                    }
+                }
+                AppPhase::Downloading { .. } => {
+                    let _ = power_switch_row(ui, theme, "Downloading model...", false, false, true);
+                }
+                AppPhase::Loading => {
+                    let _ = power_switch_row(ui, theme, "Loading model...", true, false, true);
+                }
+                AppPhase::On { backend_desc } => {
+                    let label = if doc_busy {
+                        "Unload Model (Review Docs active)".to_string()
+                    } else {
+                        format!("Loaded on {backend_desc} (click to unload)")
+                    };
+                    if power_switch_row(ui, theme, &label, true, !doc_busy, false).clicked() {
+                        let _ = self.ctrl_tx.send(CtrlCmd::TurnOff);
+                    }
+                }
+                AppPhase::Fixing { .. } => {
+                    let _ = power_switch_row(ui, theme, "Fixing text...", true, false, true);
+                }
+                AppPhase::Unloading => {
+                    let _ = power_switch_row(ui, theme, "Unloading model...", false, false, true);
+                }
+            }
+
+            let flavor = match phase {
+                AppPhase::On { backend_desc } => format!(
+                    "Model is loaded in {backend_desc} memory for instant fixes. Turning off unloads the model and frees RAM/VRAM immediately."
+                ),
+                AppPhase::Off if cached_size.is_some() => {
+                    "Model is currently unloaded (RAM/VRAM free). Turn on to load it into memory, or click the Off pill in the header."
+                        .to_string()
+                }
+                _ => "Loads the local AI model into RAM/VRAM when on, and unloads it to free memory when off."
+                    .to_string(),
+            };
+            ui.label(text_regular(flavor, 11.5, theme.text_muted));
+            if let Some(err_msg) = error {
+                self.render_error_banner(ui, theme, err_msg);
+            }
+        });
+
+        // 2. Floating Diff Popup Card
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            section_overline(ui, theme, "FLOATING DIFF POPUP");
+
+            if ui
+                .checkbox(
+                    &mut self.config.show_diff_popup,
+                    text_regular(
+                        "Show floating word-diff popup after Live Fix",
+                        12.5,
+                        theme.text_primary,
+                    ),
+                )
+                .on_hover_text(
+                    "Show a non-activating word-diff popup near your cursor after Live Fix (auto-dismisses when you type, press Esc, click away, or switch windows)",
+                )
+                .changed()
+            {
+                self.shared_show_diff_popup
+                    .store(self.config.show_diff_popup, Ordering::Relaxed);
+                self.save_current_config();
+            }
+
+            ui.add_enabled_ui(self.config.show_diff_popup, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(text_regular("Auto-dismiss timer:", 12.5, theme.text_muted));
+                    let mut changed = false;
+                    let combo_resp = egui::ComboBox::from_id_salt("diff_popup_dismiss")
+                        .width(120.0)
+                        .selected_text(text_regular(
+                            self.config.diff_popup_dismiss.label(),
+                            12.0,
+                            theme.text_primary,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for &opt in DIFF_POPUP_DISMISS_OPTIONS {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.diff_popup_dismiss,
+                                        opt,
+                                        opt.label(),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    combo_resp.response.on_hover_text(
+                        "How long before the floating diff popup closes on its own. Choose Never to keep it open until you type, press Esc, click outside, or switch windows.",
+                    );
+                    if changed {
+                        self.shared_diff_popup_dismiss.store(
+                            self.config.diff_popup_dismiss.encode_u32(),
+                            Ordering::Relaxed,
+                        );
+                        self.save_current_config();
+                    }
+                });
+            });
+        });
+
+        // 3. Window & Notifications Card
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            section_overline(ui, theme, "WINDOW & NOTIFICATIONS");
+
+            if ui
+                .checkbox(
+                    &mut self.config.minimize_to_tray_on_close,
+                    text_regular("Minimize to tray on close", 12.5, theme.text_primary),
+                )
+                .changed()
+            {
+                self.save_current_config();
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.config.show_notifications,
+                    text_regular("Notifications", 12.5, theme.text_primary),
+                )
+                .on_hover_text(
+                    "Show silent Windows notifications when On/Off or Highlight mode changes",
+                )
+                .changed()
+            {
+                self.shared_show_notifications
+                    .store(self.config.show_notifications, Ordering::Relaxed);
+                self.save_current_config();
+            }
+        });
+    }
+
+    fn render_settings_hotkeys(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &ThemeColors,
+        phase: &AppPhase,
+        error: Option<&str>,
+    ) {
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+            section_overline(ui, theme, "GLOBAL HOTKEYS");
+
+            let is_busy_hotkey = matches!(
+                phase,
+                AppPhase::Loading | AppPhase::Fixing { .. } | AppPhase::Unloading
+            );
+            let fix_desc = if self.config.fix_highlighted_only {
+                "Fix highlighted text"
+            } else {
+                "Select all & fix"
+            };
+            match render_hotkey_row(
+                ui,
+                theme,
+                Some(self.config.hotkey.display_label()),
+                fix_desc,
+                self.recording_hotkey == Some(HotkeyTarget::Fix),
+                is_busy_hotkey,
+                (self.config.hotkey != HotkeyBinding::default()).then_some("Reset"),
+                "Change Hotkey",
+            ) {
+                HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::Fix),
+                HotkeyRowAction::Secondary => {
+                    let def = HotkeyBinding::default();
+                    if let Some(conflict_name) = self.find_hotkey_conflict(HotkeyTarget::Fix, def) {
+                        self.state.lock().unwrap().error = Some(format!(
+                            "Cannot reset: {} is currently used by {conflict_name} hotkey",
+                            def.display_label()
+                        ));
+                    } else {
+                        self.config.hotkey = def;
+                        *self.shared_hotkey.lock().unwrap() = def;
+                        self.save_current_config();
+                        let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(def));
+                    }
+                }
+                HotkeyRowAction::None => {}
+            }
+
+            let is_busy_power = matches!(
+                phase,
+                AppPhase::Loading
+                    | AppPhase::Fixing { .. }
+                    | AppPhase::Unloading
+                    | AppPhase::Downloading { .. }
+            );
+            match render_hotkey_row(
+                ui,
+                theme,
+                self.config.toggle_power_hotkey.map(|b| b.display_label()),
+                "On / Off",
+                self.recording_hotkey == Some(HotkeyTarget::TogglePower),
+                is_busy_power,
+                self.config.toggle_power_hotkey.map(|_| "Clear"),
+                "Set Hotkey",
+            ) {
+                HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::TogglePower),
+                HotkeyRowAction::Secondary => {
+                    self.config.toggle_power_hotkey = None;
+                    self.save_current_config();
+                    let _ = self.ctrl_tx.send(CtrlCmd::UpdateTogglePowerHotkey(None));
+                }
+                HotkeyRowAction::None => {}
+            }
+
+            match render_hotkey_row(
+                ui,
+                theme,
+                self.config.toggle_highlight_hotkey.map(|b| b.display_label()),
+                "Highlight mode",
+                self.recording_hotkey == Some(HotkeyTarget::ToggleHighlight),
+                false,
+                self.config.toggle_highlight_hotkey.map(|_| "Clear"),
+                "Set Hotkey",
+            ) {
+                HotkeyRowAction::ToggleRecord => {
+                    self.toggle_recording(HotkeyTarget::ToggleHighlight)
+                }
+                HotkeyRowAction::Secondary => {
+                    self.config.toggle_highlight_hotkey = None;
+                    self.save_current_config();
+                    let _ = self
+                        .ctrl_tx
+                        .send(CtrlCmd::UpdateToggleHighlightHotkey(None));
+                }
+                HotkeyRowAction::None => {}
+            }
+
+            if let Some(hint) = &self.hotkey_hint {
+                ui.label(text_semibold(hint, 11.5, theme.dot_busy));
+            }
+
+            if let Some(err_msg) = error {
+                self.render_error_banner(ui, theme, err_msg);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_models(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &ThemeColors,
+        phase: &AppPhase,
+        error: Option<&str>,
+        cached_size: Option<u64>,
+        part_size: Option<u64>,
+        normalized_preview: Option<&str>,
+        is_different_from_active: bool,
+        is_compute_changed: bool,
+        doc_busy: bool,
+    ) {
+        let is_downloading = matches!(phase, AppPhase::Downloading { .. });
+        let is_busy_loading = matches!(
+            phase,
+            AppPhase::Loading | AppPhase::Unloading | AppPhase::Fixing { .. }
+        );
+
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(heading_with_subtitle(
+                    "Model Download Link",
+                    "(Hugging Face GGUF)",
+                    14.5,
+                    11.5,
+                    theme,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cache_label = match cached_size {
+                        Some(sz) => format!("Cached · {}", format_bytes(sz)),
+                        None if part_size.is_some() => {
+                            format!("Partial · {}", format_bytes(part_size.unwrap()))
+                        }
+                        None => "Not downloaded".to_string(),
+                    };
+                    ui.label(text_regular(cache_label, 11.5, theme.text_muted));
+                });
+            });
+
+            let resp = ui.add_enabled(
+                !is_downloading,
+                egui::TextEdit::singleline(&mut self.url_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("https://huggingface.co/.../model.gguf")
+                    .margin(egui::Margin::symmetric(8, 6)),
+            );
+            if resp.changed() {
+                *self.shared_url.lock().unwrap() = self.url_input.clone();
+                if let Ok(norm) = normalize_model_url(&self.url_input) {
+                    self.config.model_url = norm;
+                    self.mark_config_dirty(ctx);
+                }
+            }
+            if resp.lost_focus() {
+                self.flush_dirty_config(true);
+            }
+
+            if let Some(norm) = normalized_preview {
+                ui.label(text_regular(
+                    format!("File: {}", display_model_name(norm)),
+                    11.5,
+                    theme.text_muted,
+                ));
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                let dl_label = if is_different_from_active {
+                    if cached_size.is_some() {
+                        "Switch Model"
+                    } else {
+                        "Download & Switch"
+                    }
+                } else if is_compute_changed {
+                    "Reload Model"
+                } else if cached_size.is_some() {
+                    "Model Ready"
+                } else if part_size.is_some() {
+                    "Resume Download"
+                } else {
+                    "Download Model"
+                };
+
+                let can_click_dl = !is_downloading
+                    && !is_busy_loading
+                    && !doc_busy
+                    && (cached_size.is_none() || is_different_from_active || is_compute_changed);
+
+                if primary_button(
+                    ui,
+                    theme,
+                    dl_label,
+                    can_click_dl,
+                    egui::vec2(130.0, 28.0),
+                    12.5,
+                )
+                .clicked()
+                {
+                    let url = self.url_input.clone();
+                    if let Ok(norm) = normalize_model_url(&url) {
+                        self.url_input = norm.clone();
+                        self.config.model_url = norm.clone();
+                        *self.shared_url.lock().unwrap() = norm;
+                        self.save_current_config();
+                    } else {
+                        self.flush_dirty_config(true);
+                    }
+                    let dir = self.current_storage_dir();
+                    let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
+                        self.url_input.clone(),
+                        dir,
+                        self.config.compute_mode,
+                    ));
+                }
+
+                for preset in MODEL_PRESETS {
+                    let is_selected = normalized_preview == Some(preset.url);
+                    if chip_button(
+                        ui,
+                        theme,
+                        preset.label,
+                        is_selected,
+                        !is_downloading,
+                        egui::vec2(preset.min_width, 28.0),
+                        12.5,
+                    )
+                    .on_hover_text(preset.tooltip)
+                    .clicked()
+                        && self.url_input.trim() != preset.url
+                    {
+                        self.apply_model_url(preset.url);
+                        ctx.request_repaint();
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(text_semibold("Compute", 13.0, theme.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let can_change_compute = !is_downloading && !is_busy_loading;
+
+                    if chip_button(
+                        ui,
+                        theme,
+                        "CPU Only",
+                        self.config.compute_mode == ComputeMode::Cpu,
+                        can_change_compute,
+                        egui::vec2(78.0, 26.0),
+                        12.0,
+                    )
+                    .on_hover_text(
+                        "Run inference strictly on CPU (avoids Vulkan/iGPU driver overhead)",
+                    )
+                    .clicked()
+                        && self.config.compute_mode != ComputeMode::Cpu
+                    {
+                        self.config.compute_mode = ComputeMode::Cpu;
+                        *self.shared_compute_mode.lock().unwrap() = ComputeMode::Cpu;
+                        self.save_current_config();
+                    }
+
+                    if chip_button(
+                        ui,
+                        theme,
+                        "Auto",
+                        self.config.compute_mode == ComputeMode::Auto,
+                        can_change_compute,
+                        egui::vec2(60.0, 26.0),
+                        12.0,
+                    )
+                    .on_hover_text("Use Vulkan GPU if available with automatic CPU fallback")
+                    .clicked()
+                        && self.config.compute_mode != ComputeMode::Auto
+                    {
+                        self.config.compute_mode = ComputeMode::Auto;
+                        *self.shared_compute_mode.lock().unwrap() = ComputeMode::Auto;
+                        self.save_current_config();
+                    }
+                });
+            });
+
+            ui.add_space(2.0);
+            hairline_divider(ui, theme);
+            ui.add_space(2.0);
+
+            // Model Storage Folder selector
+            let is_custom_dir = self.config.model_dir.is_some();
+            ui.horizontal(|ui| {
+                ui.label(text_bold("Model Storage Folder", 14.5, theme.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tag = if is_custom_dir {
+                        "Custom folder"
+                    } else {
+                        "App folder (.exe)"
+                    };
+                    ui.label(text_regular(tag, 11.5, theme.text_muted));
+                });
+            });
+
+            ui.horizontal(|ui| {
+                let btn_space = if is_custom_dir { 162.0 } else { 100.0 };
+                let edit_w = (ui.available_width() - btn_space).max(120.0);
+                let dir_resp = ui.add_enabled(
+                    !is_downloading,
+                    egui::TextEdit::singleline(&mut self.dir_input)
+                        .desired_width(edit_w)
+                        .hint_text("Folder to save .gguf models")
+                        .margin(egui::Margin::symmetric(8, 5)),
+                );
+                if dir_resp.changed() {
+                    let dir = self.current_storage_dir();
+                    self.config.model_dir = if dir == default_model_dir() {
+                        None
+                    } else {
+                        Some(self.dir_input.trim().to_string())
+                    };
+                    *self.shared_dir.lock().unwrap() = dir;
+                    self.mark_config_dirty(ctx);
+                }
+                if dir_resp.lost_focus() {
+                    self.flush_dirty_config(true);
+                }
+
+                let browsing = self.browsing_folder.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(
+                        !is_downloading && !browsing,
+                        egui::Button::new(text_semibold("Browse...", 12.0, theme.text_primary))
+                            .fill(theme.btn_sec_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(egui::vec2(78.0, 27.0)),
+                    )
+                    .clicked()
+                {
+                    self.browsing_folder.store(true, Ordering::Relaxed);
+                    let guard = FolderPickerGuard {
+                        flag: Arc::clone(&self.browsing_folder),
+                        ctx: ctx.clone(),
+                    };
+                    let state_c = Arc::clone(&self.state);
+                    let init_dir = self.current_storage_dir();
+                    let _ = thread::Builder::new()
+                        .name("folder-picker".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            if let Some(chosen) = pick_folder_dialog(Some(&init_dir)) {
+                                state_c.lock().unwrap().picked_folder = Some(chosen);
+                            }
+                        });
+                }
+
+                if is_custom_dir
+                    && ui
+                        .add_enabled(
+                            !is_downloading,
+                            egui::Button::new(text_regular("Reset", 11.5, theme.text_muted))
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(54.0, 27.0)),
+                        )
+                        .clicked()
+                {
+                    self.apply_storage_dir(default_model_dir());
+                }
+            });
+
+            if let Some(err_msg) = error {
+                self.render_error_banner(ui, theme, err_msg);
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_modal(
+        &mut self,
+        ctx: &egui::Context,
+        theme: &ThemeColors,
+        phase: &AppPhase,
+        error: Option<&str>,
+        cached_size: Option<u64>,
+        part_size: Option<u64>,
+        normalized_preview: Option<&str>,
+        is_different_from_active: bool,
+        is_compute_changed: bool,
+        doc_busy: bool,
+        was_recording_hotkey: bool,
+    ) {
+        let screen = ctx.screen_rect();
+        let backdrop_alpha = if self.config.dark_mode { 145 } else { 90 };
+        let modal_w = (screen.width() - 32.0).clamp(380.0, 560.0);
+        let modal_h = (screen.height() - 40.0).clamp(360.0, 620.0);
+        let mut should_close = false;
+
+        let modal_id = egui::Id::new("settings_modal");
+        let modal_frame = egui::Frame::new()
+            .fill(theme.bg_window)
+            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+            .corner_radius(egui::CornerRadius::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 2,
+                color: egui::Color32::from_black_alpha(if self.config.dark_mode {
+                    150
+                } else {
+                    65
+                }),
+            })
+            .inner_margin(egui::Margin::same(14));
+
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).order(egui::Order::Middle))
+            .backdrop_color(egui::Color32::from_black_alpha(backdrop_alpha))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.set_height(modal_h);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(text_bold("Settings", 17.0, theme.text_primary));
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(text_bold(
+                                        "×",
+                                        15.0,
+                                        theme.text_muted,
+                                    ))
+                                    .fill(theme.btn_sec_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .min_size(egui::vec2(26.0, 24.0)),
+                                )
+                                .on_hover_text("Close settings (Esc)")
+                                .clicked()
+                            {
+                                should_close = true;
+                            }
+                        },
+                    );
+                });
+
+                let sel_tab = match self.settings_tab {
+                    SettingsTab::General => 0,
+                    SettingsTab::Hotkeys => 1,
+                    SettingsTab::Models => 2,
+                    SettingsTab::IgnoreWords => 3,
+                };
+                if let Some(next) = segmented_tabs(
+                    ui,
+                    theme,
+                    ui.id().with("settings_tabs"),
+                    &["General", "Hotkeys", "Models", "Ignore Words"],
+                    sel_tab,
+                ) {
+                    self.settings_tab = match next {
+                        0 => SettingsTab::General,
+                        1 => SettingsTab::Hotkeys,
+                        2 => SettingsTab::Models,
+                        _ => SettingsTab::IgnoreWords,
+                    };
+                    if self.settings_tab != SettingsTab::IgnoreWords {
+                        self.ignore_state.confirm_clear_all = false;
+                    }
+                    if self.settings_tab != SettingsTab::Hotkeys
+                        && self.recording_hotkey.is_some()
+                    {
+                        self.recording_hotkey = None;
+                        self.shared_recording.store(false, Ordering::Relaxed);
+                        self.hotkey_hint = None;
+                    }
+                }
+
+                let body_h = ui.available_height().max(180.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
+                    match self.settings_tab {
+                        SettingsTab::IgnoreWords => {
+                            self.render_ignore_words_tab(ui, theme);
+                        }
+                        SettingsTab::General
+                        | SettingsTab::Hotkeys
+                        | SettingsTab::Models => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_modal_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                                    match self.settings_tab {
+                                        SettingsTab::General => {
+                                            self.render_settings_general(
+                                                ui,
+                                                theme,
+                                                phase,
+                                                error,
+                                                cached_size,
+                                                part_size,
+                                                doc_busy,
+                                            );
+                                        }
+                                        SettingsTab::Hotkeys => {
+                                            self.render_settings_hotkeys(
+                                                ui, theme, phase, error,
+                                            );
+                                        }
+                                        SettingsTab::Models => {
+                                            self.render_settings_models(
+                                                ui,
+                                                ctx,
+                                                theme,
+                                                phase,
+                                                error,
+                                                cached_size,
+                                                part_size,
+                                                normalized_preview,
+                                                is_different_from_active,
+                                                is_compute_changed,
+                                                doc_busy,
+                                            );
+                                        }
+                                        SettingsTab::IgnoreWords => {}
+                                    }
+                                });
+                        }
+                    }
+                });
+            });
+
+        let backdrop_clicked =
+            modal_resp.backdrop_response.clicked() && !modal_resp.any_popup_open;
+        let esc_close = !was_recording_hotkey
+            && modal_resp.is_top_modal
+            && !modal_resp.any_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+        if should_close || backdrop_clicked || esc_close {
+            self.close_settings();
+        }
+    }
 }
 
 fn build_inline_diff_job(ops: &[DiffOp], theme: &ThemeColors) -> egui::text::LayoutJob {
@@ -2725,6 +3676,7 @@ impl eframe::App for KeyboardLlmApp {
             }
         }
 
+        let was_recording_hotkey = self.recording_hotkey.is_some();
         self.handle_hotkey_recording(ctx);
 
         let (
@@ -2738,6 +3690,8 @@ impl eframe::App for KeyboardLlmApp {
             toggle_power_hotkey_revert,
             toggle_highlight_hotkey_revert,
             highlight_sync,
+            last_fix,
+            open_last_fix_panel,
         ) = {
             let mut s = self.state.lock().unwrap();
             (
@@ -2751,8 +3705,14 @@ impl eframe::App for KeyboardLlmApp {
                 s.toggle_power_hotkey_revert.take(),
                 s.toggle_highlight_hotkey_revert.take(),
                 s.highlight_sync.take(),
+                s.last_fix.clone(),
+                std::mem::take(&mut s.open_last_fix_panel),
             )
         };
+        if open_last_fix_panel {
+            self.active_tab = ActiveTab::LiveFix;
+            self.close_settings();
+        }
 
         if let Some(folder) = picked_folder {
             self.apply_storage_dir(folder);
@@ -2849,37 +3809,106 @@ impl eframe::App for KeyboardLlmApp {
                     ui.label(text_bold("LLM Grammarly", 20.0, theme.text_primary));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (dot_color, status_text): (egui::Color32, String) = match &phase {
-                            AppPhase::Off if cached_size.is_none() => {
-                                (theme.dot_busy, "Setup".to_string())
-                            }
-                            AppPhase::Off => (theme.dot_off, "Off".to_string()),
+                        let (dot_color, status_text, status_clickable, status_tooltip): (
+                            egui::Color32,
+                            String,
+                            bool,
+                            String,
+                        ) = match &phase {
+                            AppPhase::Off if cached_size.is_none() => (
+                                theme.dot_busy,
+                                "Setup".to_string(),
+                                true,
+                                "No model downloaded yet — click to download and load the model"
+                                    .to_string(),
+                            ),
+                            AppPhase::Off => (
+                                theme.dot_off,
+                                "Off".to_string(),
+                                true,
+                                "Model unloaded (RAM/VRAM free) — click to load model and turn on Live Fix"
+                                    .to_string(),
+                            ),
                             AppPhase::Downloading {
                                 downloaded, total, ..
                             } => {
-                                if let Some(tot) = total.filter(|&t| t > 0) {
+                                let lbl = if let Some(tot) = total.filter(|&t| t > 0) {
                                     let pct = ((*downloaded as f64 / tot as f64) * 100.0)
                                         .clamp(0.0, 100.0);
-                                    (theme.dot_busy, format!("Downloading {pct:.0}%"))
+                                    format!("Downloading {pct:.0}%")
                                 } else {
-                                    (theme.dot_busy, "Downloading...".to_string())
-                                }
+                                    "Downloading...".to_string()
+                                };
+                                (
+                                    theme.dot_busy,
+                                    lbl,
+                                    false,
+                                    "Downloading model from Hugging Face...".to_string(),
+                                )
                             }
-                            AppPhase::Loading => (theme.dot_busy, "Loading...".to_string()),
-                            AppPhase::On { .. } => (theme.dot_ready, "Ready".to_string()),
-                            AppPhase::Fixing { .. } => (theme.dot_busy, "Fixing...".to_string()),
-                            AppPhase::Unloading => (theme.dot_busy, "Unloading...".to_string()),
+                            AppPhase::Loading => (
+                                theme.dot_busy,
+                                "Loading...".to_string(),
+                                false,
+                                "Loading model into memory...".to_string(),
+                            ),
+                            AppPhase::On { backend_desc } => (
+                                theme.dot_ready,
+                                "Ready".to_string(),
+                                !doc_busy,
+                                if doc_busy {
+                                    format!(
+                                        "Loaded on {backend_desc} — finish or cancel Review Docs before unloading"
+                                    )
+                                } else {
+                                    format!(
+                                        "Model loaded on {backend_desc} — click to unload and free RAM/VRAM"
+                                    )
+                                },
+                            ),
+                            AppPhase::Fixing { .. } => (
+                                theme.dot_busy,
+                                "Fixing...".to_string(),
+                                false,
+                                "Running Live Fix inference...".to_string(),
+                            ),
+                            AppPhase::Unloading => (
+                                theme.dot_busy,
+                                "Unloading...".to_string(),
+                                false,
+                                "Unloading model and freeing RAM/VRAM...".to_string(),
+                            ),
                         };
                         let is_ready_status = matches!(phase, AppPhase::On { .. });
                         let is_busy_status = phase.is_busy();
-                        status_pill(
+                        if status_pill(
                             ui,
                             &theme,
                             dot_color,
                             &status_text,
                             is_busy_status,
                             is_ready_status,
-                        );
+                            status_clickable,
+                            &status_tooltip,
+                        )
+                        .clicked()
+                            && status_clickable
+                        {
+                            if is_on {
+                                let _ = self.ctrl_tx.send(CtrlCmd::TurnOff);
+                            } else {
+                                self.trigger_turn_on();
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        if settings_gear_button(ui, self.settings_open, &theme).clicked() {
+                            if self.settings_open {
+                                self.close_settings();
+                            } else {
+                                self.settings_open = true;
+                            }
+                        }
 
                         ui.add_space(6.0);
                         if theme_switch(ui, self.config.dark_mode, &theme).clicked() {
@@ -2898,857 +3927,382 @@ impl eframe::App for KeyboardLlmApp {
                 let selected_tab = match self.active_tab {
                     ActiveTab::LiveFix => 0,
                     ActiveTab::ReviewDocs => 1,
-                    ActiveTab::IgnoreWords => 2,
                 };
                 if let Some(next_tab) = segmented_tabs(
                     ui,
                     &theme,
                     ui.id().with("main_tabs"),
-                    &["Live Fix", "Review Docs", "Ignore Words"],
+                    &["Live Fix", "Review Docs"],
                     selected_tab,
                 ) {
-                    match next_tab {
-                        0 => {
-                            self.active_tab = ActiveTab::LiveFix;
-                            self.ignore_state.confirm_clear_all = false;
-                        }
-                        1 => {
-                            self.active_tab = ActiveTab::ReviewDocs;
-                            self.ignore_state.confirm_clear_all = false;
-                        }
-                        _ => {
-                            self.active_tab = ActiveTab::IgnoreWords;
-                        }
-                    }
+                    self.active_tab = if next_tab == 0 {
+                        ActiveTab::LiveFix
+                    } else {
+                        ActiveTab::ReviewDocs
+                    };
                 }
 
                 match self.active_tab {
                     ActiveTab::LiveFix => {
-                egui::ScrollArea::vertical()
-                    .id_salt("live_fix_scroll")
-                    .auto_shrink([false, true])
-                    .max_height((ui.available_height() - 58.0).max(160.0))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                        let is_downloading = matches!(phase, AppPhase::Downloading { .. });
+                        let show_setup_card =
+                            is_downloading || (matches!(phase, AppPhase::Off) && cached_size.is_none());
 
-                // 2. Main Power & Interactive Download Card
-                card_frame(&theme).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+                        // 2a. First-launch setup or active download card
+                        if show_setup_card {
+                            card_frame(&theme).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
 
-                    match &phase {
-                        AppPhase::Off => {
-                            if cached_size.is_none() {
-                                egui::Frame::new()
-                                    .fill(theme.bg_callout)
-                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        let title = if let Some(ps) = part_size {
-                                            format!("Download paused — {} saved", format_bytes(ps))
-                                        } else {
-                                            "No model downloaded yet".to_string()
-                                        };
-                                        ui.label(text_bold(title, 14.5, theme.text_primary));
-                                        let desc = if let Some(preset) =
-                                            preset_for_url(normalized_preview.as_deref())
-                                        {
-                                            format!(
-                                                "Click below to download the {} model ({}) from Hugging Face to your storage folder.",
-                                                preset.label, preset.summary
-                                            )
-                                        } else {
-                                            "Click below to download the selected GGUF model from Hugging Face to your storage folder."
-                                                .to_string()
-                                        };
-                                        ui.label(text_regular(desc, 12.0, theme.text_muted));
-                                    });
-                            }
-
-                            let switch_label = if cached_size.is_some() {
-                                "Turn On"
-                            } else if part_size.is_some() {
-                                "Resume Download & Turn On"
-                            } else {
-                                "Download & Turn On"
-                            };
-                            if power_switch_row(ui, &theme, switch_label, false, true, false)
-                                .clicked()
-                            {
-                                let url = self.url_input.clone();
-                                if let Ok(norm) = normalize_model_url(&url) {
-                                    self.url_input = norm.clone();
-                                    self.config.model_url = norm.clone();
-                                    *self.shared_url.lock().unwrap() = norm;
-                                    self.save_current_config();
-                                } else {
-                                    self.flush_dirty_config(true);
-                                }
-                                let dir = self.current_storage_dir();
-                                let _ = self.ctrl_tx.send(CtrlCmd::TurnOn(
-                                    self.url_input.clone(),
-                                    dir,
-                                    self.config.compute_mode,
-                                ));
-                            }
-
-                            if cached_size.is_none() {
-                                if let Some(part) = part_path.as_ref().filter(|_| part_size.is_some()) {
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(text_regular(
-                                                            "Discard partial file",
-                                                            11.5,
-                                                            theme.text_muted,
-                                                        ))
-                                                        .frame(false),
+                                match &phase {
+                                    AppPhase::Off => {
+                                        egui::Frame::new()
+                                            .fill(theme.bg_callout)
+                                            .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                let title = if let Some(ps) = part_size {
+                                                    format!(
+                                                        "Download paused — {} saved",
+                                                        format_bytes(ps)
                                                     )
-                                                    .clicked()
+                                                } else {
+                                                    "No model downloaded yet".to_string()
+                                                };
+                                                ui.label(text_bold(title, 14.5, theme.text_primary));
+                                                let desc = if let Some(preset) =
+                                                    preset_for_url(normalized_preview.as_deref())
                                                 {
-                                                    crate::downloader::discard_partial_download(
-                                                        part,
-                                                    );
-                                                    self.file_cache.invalidate();
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            }
-                        }
-                        AppPhase::Downloading {
-                            downloaded,
-                            total,
-                            speed_bps,
-                            dest_display,
-                        } => {
-                            egui::Frame::new()
-                                .fill(theme.bg_callout)
-                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 7.0;
+                                                    format!(
+                                                        "Download the {} model ({}) from Hugging Face to load into memory and start fixing text.",
+                                                        preset.label, preset.summary
+                                                    )
+                                                } else {
+                                                    "Download the selected GGUF model from Hugging Face to load into memory and start fixing text."
+                                                        .to_string()
+                                                };
+                                                ui.label(text_regular(desc, 12.0, theme.text_muted));
+                                            });
 
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        let heading = if *downloaded == 0 {
-                                            "Connecting to Hugging Face..."
+                                        let btn_lbl = if part_size.is_some() {
+                                            "Resume Download & Turn On"
                                         } else {
-                                            "Downloading model from Hugging Face..."
+                                            "Download & Turn On"
                                         };
-                                        ui.label(text_bold(heading, 14.0, theme.text_primary));
-                                        if let Some(tot) = total.filter(|&t| t > 0) {
-                                            let pct = ((*downloaded as f64 / tot as f64) * 100.0)
-                                                .clamp(0.0, 100.0);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
+                                        if primary_button(
+                                            ui,
+                                            &theme,
+                                            btn_lbl,
+                                            true,
+                                            egui::vec2(ui.available_width(), 36.0),
+                                            13.5,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.trigger_turn_on();
+                                        }
+
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(text_regular(
+                                                        "Choose preset / folder in Settings...",
+                                                        11.5,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.open_settings(SettingsTab::Models);
+                                            }
+                                            if let Some(part) =
+                                                part_path.as_ref().filter(|_| part_size.is_some())
+                                            {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(text_regular(
+                                                                    "Discard partial file",
+                                                                    11.5,
+                                                                    theme.text_muted,
+                                                                ))
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            crate::downloader::discard_partial_download(part);
+                                                            self.file_cache.invalidate();
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    }
+                                    AppPhase::Downloading {
+                                        downloaded,
+                                        total,
+                                        speed_bps,
+                                        dest_display,
+                                    } => {
+                                        egui::Frame::new()
+                                            .fill(theme.bg_callout)
+                                            .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.spacing_mut().item_spacing.y = 7.0;
+
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    let heading = if *downloaded == 0 {
+                                                        "Connecting to Hugging Face..."
+                                                    } else {
+                                                        "Downloading model from Hugging Face..."
+                                                    };
                                                     ui.label(text_bold(
-                                                        format!("{pct:.0}%"),
+                                                        heading,
                                                         14.0,
                                                         theme.text_primary,
                                                     ));
-                                                },
-                                            );
-                                        }
-                                    });
+                                                    if let Some(tot) = total.filter(|&t| t > 0) {
+                                                        let pct = ((*downloaded as f64 / tot as f64)
+                                                            * 100.0)
+                                                            .clamp(0.0, 100.0);
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(text_bold(
+                                                                    format!("{pct:.0}%"),
+                                                                    14.0,
+                                                                    theme.text_primary,
+                                                                ));
+                                                            },
+                                                        );
+                                                    }
+                                                });
 
-                                    let frac = total
-                                        .filter(|&t| t > 0)
-                                        .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
-                                        .unwrap_or(0.0);
-                                    draw_neutral_progress_bar(ui, &theme, frac, total.is_none());
+                                                let frac = total
+                                                    .filter(|&t| t > 0)
+                                                    .map(|t| {
+                                                        (*downloaded as f32 / t as f32)
+                                                            .clamp(0.0, 1.0)
+                                                    })
+                                                    .unwrap_or(0.0);
+                                                draw_neutral_progress_bar(
+                                                    ui,
+                                                    &theme,
+                                                    frac,
+                                                    total.is_none(),
+                                                );
 
-                                    let mut stats = if let Some(tot) = total {
-                                        format!(
-                                            "{} / {}  ·  {}",
-                                            format_bytes(*downloaded),
-                                            format_bytes(*tot),
-                                            format_speed(*speed_bps)
+                                                let mut stats = if let Some(tot) = total {
+                                                    format!(
+                                                        "{} / {}  ·  {}",
+                                                        format_bytes(*downloaded),
+                                                        format_bytes(*tot),
+                                                        format_speed(*speed_bps)
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}  ·  {}",
+                                                        format_bytes(*downloaded),
+                                                        format_speed(*speed_bps)
+                                                    )
+                                                };
+                                                if let Some(eta) =
+                                                    format_eta(*downloaded, *total, *speed_bps)
+                                                {
+                                                    stats.push_str(&format!("  ·  {eta}"));
+                                                }
+                                                ui.label(text_semibold(
+                                                    stats,
+                                                    12.0,
+                                                    theme.text_primary,
+                                                ));
+
+                                                let dest_short = shorten_middle(dest_display, 58);
+                                                ui.label(text_regular(
+                                                    format!("Saving to: {dest_short}"),
+                                                    11.5,
+                                                    theme.text_muted,
+                                                ))
+                                                .on_hover_text(dest_display);
+                                            });
+
+                                        if secondary_button(
+                                            ui,
+                                            &theme,
+                                            "Pause / Cancel Download",
+                                            36.0,
                                         )
-                                    } else {
-                                        format!(
-                                            "{}  ·  {}",
-                                            format_bytes(*downloaded),
-                                            format_speed(*speed_bps)
-                                        )
-                                    };
-                                    if let Some(eta) = format_eta(*downloaded, *total, *speed_bps) {
-                                        stats.push_str(&format!("  ·  {eta}"));
-                                    }
-                                    ui.label(text_semibold(stats, 12.0, theme.text_primary));
-
-                                    let dest_short = shorten_middle(dest_display, 58);
-                                    ui.label(text_regular(
-                                        format!("Saving to: {dest_short}"),
-                                        11.5,
-                                        theme.text_muted,
-                                    ))
-                                    .on_hover_text(dest_display);
-                                });
-
-                            if secondary_button(ui, &theme, "Pause / Cancel Download", 38.0)
-                                .clicked()
-                            {
-                                let _ = self.ctrl_tx.send(CtrlCmd::CancelDownload);
-                            }
-                        }
-                        AppPhase::Loading => {
-                            let _ = power_switch_row(
-                                ui,
-                                &theme,
-                                "Loading model...",
-                                true,
-                                false,
-                                true,
-                            );
-                        }
-                        AppPhase::On { .. } => {
-                            let label = if doc_busy {
-                                "Turn Off (Review Docs active)"
-                            } else {
-                                "Turn Off"
-                            };
-                            if power_switch_row(ui, &theme, label, true, !doc_busy, false).clicked()
-                            {
-                                let _ = self.ctrl_tx.send(CtrlCmd::TurnOff);
-                            }
-                        }
-                        AppPhase::Fixing { .. } => {
-                            let _ =
-                                power_switch_row(ui, &theme, "Fixing text...", true, false, true);
-                        }
-                        AppPhase::Unloading => {
-                            let _ = power_switch_row(
-                                ui,
-                                &theme,
-                                "Unloading model...",
-                                false,
-                                false,
-                                true,
-                            );
-                        }
-                    }
-
-                    ui.add_space(2.0);
-                    hairline_divider(ui, &theme);
-
-                    // Highlighted-only mode switch row
-                    let is_fixing = matches!(phase, AppPhase::Fixing { .. });
-                    let hl_resp = inline_switch_row(
-                        ui,
-                        &theme,
-                        egui::Id::new("fix_highlighted_only_switch"),
-                        "Fix highlighted text only",
-                        self.config.fix_highlighted_only,
-                        !is_fixing,
-                    )
-                    .on_hover_text(
-                        "When on, skips Ctrl+A and only corrects text you have highlighted",
-                    );
-                    if hl_resp.clicked() {
-                        self.config.fix_highlighted_only = !self.config.fix_highlighted_only;
-                        self.shared_highlighted_only
-                            .store(self.config.fix_highlighted_only, Ordering::Relaxed);
-                        self.save_current_config();
-                        if self.config.show_notifications {
-                            if let Some(sh) = self.shell.as_ref() {
-                                notify_highlight_mode(sh, self.config.fix_highlighted_only, is_on);
-                            }
-                        }
-                    }
-
-                    hairline_divider(ui, &theme);
-
-                    // Wrong-word context fix switch row (GPU / CPU Strong / custom models)
-                    let wrong_word_hover = if model_supports_wrong_words {
-                        "Uses sentence context to fix muscle-memory wrong words, homophones, and accidentally skipped missing words without rephrasing"
-                    } else {
-                        "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
-                    };
-                    let wrong_word_resp = inline_switch_row(
-                        ui,
-                        &theme,
-                        egui::Id::new("fix_wrong_words_switch"),
-                        "Fix wrong words (context)",
-                        self.config.fix_wrong_words && model_supports_wrong_words,
-                        !is_fixing && model_supports_wrong_words,
-                    )
-                    .on_hover_text(wrong_word_hover);
-                    if wrong_word_resp.clicked() {
-                        self.config.fix_wrong_words = !self.config.fix_wrong_words;
-                        self.shared_fix_wrong_words
-                            .store(self.config.fix_wrong_words, Ordering::Relaxed);
-                        self.save_current_config();
-                    }
-
-                    hairline_divider(ui, &theme);
-                    ui.add_space(2.0);
-                    section_overline(ui, &theme, "HOTKEYS");
-
-                    // Hotkey rows (Fix, On / Off toggle, Highlight mode toggle)
-                    let is_busy_hotkey = matches!(
-                        phase,
-                        AppPhase::Loading | AppPhase::Fixing { .. } | AppPhase::Unloading
-                    );
-                    let fix_desc = if self.config.fix_highlighted_only {
-                        "Fix highlighted text"
-                    } else {
-                        "Select all & fix"
-                    };
-                    match render_hotkey_row(
-                        ui,
-                        &theme,
-                        Some(self.config.hotkey.display_label()),
-                        fix_desc,
-                        self.recording_hotkey == Some(HotkeyTarget::Fix),
-                        is_busy_hotkey,
-                        (self.config.hotkey != HotkeyBinding::default()).then_some("Reset"),
-                        "Change Hotkey",
-                    ) {
-                        HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::Fix),
-                        HotkeyRowAction::Secondary => {
-                            let def = HotkeyBinding::default();
-                            if let Some(conflict_name) =
-                                self.find_hotkey_conflict(HotkeyTarget::Fix, def)
-                            {
-                                self.state.lock().unwrap().error = Some(format!(
-                                    "Cannot reset: {} is currently used by {conflict_name} hotkey",
-                                    def.display_label()
-                                ));
-                            } else {
-                                self.config.hotkey = def;
-                                *self.shared_hotkey.lock().unwrap() = def;
-                                self.save_current_config();
-                                let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(def));
-                            }
-                        }
-                        HotkeyRowAction::None => {}
-                    }
-
-                    let is_busy_power = matches!(
-                        phase,
-                        AppPhase::Loading
-                            | AppPhase::Fixing { .. }
-                            | AppPhase::Unloading
-                            | AppPhase::Downloading { .. }
-                    );
-                    match render_hotkey_row(
-                        ui,
-                        &theme,
-                        self.config.toggle_power_hotkey.map(|b| b.display_label()),
-                        "On / Off",
-                        self.recording_hotkey == Some(HotkeyTarget::TogglePower),
-                        is_busy_power,
-                        self.config.toggle_power_hotkey.map(|_| "Clear"),
-                        "Set Hotkey",
-                    ) {
-                        HotkeyRowAction::ToggleRecord => {
-                            self.toggle_recording(HotkeyTarget::TogglePower)
-                        }
-                        HotkeyRowAction::Secondary => {
-                            self.config.toggle_power_hotkey = None;
-                            self.save_current_config();
-                            let _ = self.ctrl_tx.send(CtrlCmd::UpdateTogglePowerHotkey(None));
-                        }
-                        HotkeyRowAction::None => {}
-                    }
-
-                    match render_hotkey_row(
-                        ui,
-                        &theme,
-                        self.config.toggle_highlight_hotkey.map(|b| b.display_label()),
-                        "Highlight mode",
-                        self.recording_hotkey == Some(HotkeyTarget::ToggleHighlight),
-                        false,
-                        self.config.toggle_highlight_hotkey.map(|_| "Clear"),
-                        "Set Hotkey",
-                    ) {
-                        HotkeyRowAction::ToggleRecord => {
-                            self.toggle_recording(HotkeyTarget::ToggleHighlight)
-                        }
-                        HotkeyRowAction::Secondary => {
-                            self.config.toggle_highlight_hotkey = None;
-                            self.save_current_config();
-                            let _ = self
-                                .ctrl_tx
-                                .send(CtrlCmd::UpdateToggleHighlightHotkey(None));
-                        }
-                        HotkeyRowAction::None => {}
-                    }
-
-                    if let Some(hint) = &self.hotkey_hint {
-                        ui.label(text_semibold(hint, 11.5, theme.dot_busy));
-                    }
-
-                    // Status notice line
-                    if matches!(phase, AppPhase::Fixing { .. }) {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(text_regular(&notice, 11.5, theme.text_muted));
-                        });
-                    } else if !matches!(
-                        phase,
-                        AppPhase::Downloading { .. } | AppPhase::Loading | AppPhase::Unloading
-                    ) {
-                        ui.label(text_regular(&notice, 11.5, theme.text_muted));
-                    }
-
-                    if let Some(err_msg) = error {
-                        egui::Frame::new()
-                            .fill(theme.error_bg)
-                            .stroke(egui::Stroke::new(1.0_f32, theme.error_border))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(text_semibold(&err_msg, 12.0, theme.error_text));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("×").clicked() {
-                                                self.state.lock().unwrap().error = None;
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                    }
-                });
-
-                // 3. Model Source & Storage Folder Card (collapsible)
-                let is_downloading = matches!(phase, AppPhase::Downloading { .. });
-                let is_busy_loading = matches!(
-                    phase,
-                    AppPhase::Loading | AppPhase::Unloading | AppPhase::Fixing { .. }
-                );
-                let force_expand_model = cached_size.is_none()
-                    || is_downloading
-                    || is_different_from_active
-                    || is_compute_changed;
-                let model_expanded = self.model_settings_open || force_expand_model;
-
-                card_frame(&theme).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
-
-                    let model_summary =
-                        if let Some(preset) = preset_for_url(normalized_preview.as_deref()) {
-                            preset.label.to_string()
-                        } else if let Some(norm) = normalized_preview.as_deref() {
-                            display_model_name(norm).to_string()
-                        } else {
-                            "Custom model".to_string()
-                        };
-                    let compute_summary = match self.config.compute_mode {
-                        ComputeMode::Auto => "Auto",
-                        ComputeMode::Cpu => "CPU Only",
-                    };
-                    let cache_short = match cached_size {
-                        Some(sz) => format_bytes(sz),
-                        None if part_size.is_some() => {
-                            format!("Partial {}", format_bytes(part_size.unwrap()))
-                        }
-                        None => "Not downloaded".to_string(),
-                    };
-
-                    let summary = format!("{model_summary} · {compute_summary} · {cache_short}");
-                    if collapsible_section_header(
-                        ui,
-                        &theme,
-                        "Model & Storage",
-                        &summary,
-                        model_expanded,
-                        !force_expand_model,
-                    )
-                    .clicked()
-                        && !force_expand_model
-                    {
-                        self.model_settings_open = !self.model_settings_open;
-                    }
-
-                    if model_expanded {
-                        hairline_divider(ui, &theme);
-
-                    ui.horizontal(|ui| {
-                        ui.label(heading_with_subtitle(
-                            "Model Download Link",
-                            "(Hugging Face GGUF)",
-                            14.0,
-                            11.5,
-                            &theme,
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let cache_label = match cached_size {
-                                Some(sz) => format!("Cached · {}", format_bytes(sz)),
-                                None if part_size.is_some() => {
-                                    format!("Partial · {}", format_bytes(part_size.unwrap()))
-                                }
-                                None => "Not downloaded".to_string(),
-                            };
-                            ui.label(text_regular(cache_label, 11.5, theme.text_muted));
-                        });
-                    });
-
-                    let resp = ui.add_enabled(
-                        !is_downloading,
-                        egui::TextEdit::singleline(&mut self.url_input)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://huggingface.co/.../model.gguf")
-                            .margin(egui::Margin::symmetric(8, 6)),
-                    );
-                    if resp.changed() {
-                        *self.shared_url.lock().unwrap() = self.url_input.clone();
-                        if let Ok(norm) = normalize_model_url(&self.url_input) {
-                            self.config.model_url = norm;
-                            self.mark_config_dirty(ctx);
-                        }
-                    }
-                    if resp.lost_focus() {
-                        self.flush_dirty_config(true);
-                    }
-
-                    if let Some(norm) = normalized_preview.as_deref() {
-                        ui.label(text_regular(
-                            format!("File: {}", display_model_name(norm)),
-                            11.5,
-                            theme.text_muted,
-                        ));
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        let dl_label = if is_different_from_active {
-                            if cached_size.is_some() {
-                                "Switch Model"
-                            } else {
-                                "Download & Switch"
-                            }
-                        } else if is_compute_changed {
-                            "Reload Model"
-                        } else if cached_size.is_some() {
-                            "Model Ready"
-                        } else if part_size.is_some() {
-                            "Resume Download"
-                        } else {
-                            "Download Model"
-                        };
-
-                        let can_click_dl = !is_downloading
-                            && !is_busy_loading
-                            && !doc_busy
-                            && (cached_size.is_none()
-                                || is_different_from_active
-                                || is_compute_changed);
-
-                        if primary_button(
-                            ui,
-                            &theme,
-                            dl_label,
-                            can_click_dl,
-                            egui::vec2(130.0, 28.0),
-                            12.5,
-                        )
-                        .clicked()
-                        {
-                            let url = self.url_input.clone();
-                            if let Ok(norm) = normalize_model_url(&url) {
-                                self.url_input = norm.clone();
-                                self.config.model_url = norm.clone();
-                                *self.shared_url.lock().unwrap() = norm;
-                                self.save_current_config();
-                            } else {
-                                self.flush_dirty_config(true);
-                            }
-                            let dir = self.current_storage_dir();
-                            let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
-                                self.url_input.clone(),
-                                dir,
-                                self.config.compute_mode,
-                            ));
-                        }
-
-                        for preset in MODEL_PRESETS {
-                            let is_selected = normalized_preview.as_deref() == Some(preset.url);
-                            if chip_button(
-                                ui,
-                                &theme,
-                                preset.label,
-                                is_selected,
-                                !is_downloading,
-                                egui::vec2(preset.min_width, 28.0),
-                                12.5,
-                            )
-                            .on_hover_text(preset.tooltip)
-                            .clicked()
-                                && self.url_input.trim() != preset.url
-                            {
-                                self.apply_model_url(preset.url);
-                                ctx.request_repaint();
-                            }
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label(text_semibold("Compute", 13.0, theme.text_primary));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let can_change_compute = !is_downloading && !is_busy_loading;
-
-                            if chip_button(
-                                ui,
-                                &theme,
-                                "CPU Only",
-                                self.config.compute_mode == ComputeMode::Cpu,
-                                can_change_compute,
-                                egui::vec2(78.0, 26.0),
-                                12.0,
-                            )
-                            .on_hover_text(
-                                "Run inference strictly on CPU (avoids Vulkan/iGPU driver overhead)",
-                            )
-                            .clicked()
-                                && self.config.compute_mode != ComputeMode::Cpu
-                            {
-                                self.config.compute_mode = ComputeMode::Cpu;
-                                *self.shared_compute_mode.lock().unwrap() = ComputeMode::Cpu;
-                                self.save_current_config();
-                            }
-
-                            if chip_button(
-                                ui,
-                                &theme,
-                                "Auto",
-                                self.config.compute_mode == ComputeMode::Auto,
-                                can_change_compute,
-                                egui::vec2(60.0, 26.0),
-                                12.0,
-                            )
-                            .on_hover_text("Use Vulkan GPU if available with automatic CPU fallback")
-                            .clicked()
-                                && self.config.compute_mode != ComputeMode::Auto
-                            {
-                                self.config.compute_mode = ComputeMode::Auto;
-                                *self.shared_compute_mode.lock().unwrap() = ComputeMode::Auto;
-                                self.save_current_config();
-                            }
-                        });
-                    });
-
-                    ui.add_space(2.0);
-                    hairline_divider(ui, &theme);
-                    ui.add_space(2.0);
-
-                    // Model Storage Folder selector
-                    let is_custom_dir = self.config.model_dir.is_some();
-                    ui.horizontal(|ui| {
-                        ui.label(text_bold("Model Storage Folder", 15.0, theme.text_primary));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let tag = if is_custom_dir {
-                                "Custom folder"
-                            } else {
-                                "App folder (.exe)"
-                            };
-                            ui.label(text_regular(tag, 11.5, theme.text_muted));
-                        });
-                    });
-
-                    ui.horizontal(|ui| {
-                        let btn_space = if is_custom_dir { 162.0 } else { 100.0 };
-                        let edit_w = (ui.available_width() - btn_space).max(120.0);
-                        let dir_resp = ui.add_enabled(
-                            !is_downloading,
-                            egui::TextEdit::singleline(&mut self.dir_input)
-                                .desired_width(edit_w)
-                                .hint_text("Folder to save .gguf models")
-                                .margin(egui::Margin::symmetric(8, 5)),
-                        );
-                        if dir_resp.changed() {
-                            let dir = self.current_storage_dir();
-                            self.config.model_dir = if dir == default_model_dir() {
-                                None
-                            } else {
-                                Some(self.dir_input.trim().to_string())
-                            };
-                            *self.shared_dir.lock().unwrap() = dir;
-                            self.mark_config_dirty(ctx);
-                        }
-                        if dir_resp.lost_focus() {
-                            self.flush_dirty_config(true);
-                        }
-
-                        let browsing = self.browsing_folder.load(Ordering::Relaxed);
-                        if ui
-                            .add_enabled(
-                                !is_downloading && !browsing,
-                                egui::Button::new(text_semibold(
-                                    "Browse...",
-                                    12.0,
-                                    theme.text_primary,
-                                ))
-                                .fill(theme.btn_sec_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .min_size(egui::vec2(78.0, 27.0)),
-                            )
-                            .clicked()
-                        {
-                            self.browsing_folder.store(true, Ordering::Relaxed);
-                            let guard = FolderPickerGuard {
-                                flag: Arc::clone(&self.browsing_folder),
-                                ctx: ctx.clone(),
-                            };
-                            let state_c = Arc::clone(&self.state);
-                            let init_dir = self.current_storage_dir();
-                            let _ = thread::Builder::new()
-                                .name("folder-picker".to_string())
-                                .spawn(move || {
-                                    let _guard = guard;
-                                    if let Some(chosen) = pick_folder_dialog(Some(&init_dir)) {
-                                        state_c.lock().unwrap().picked_folder = Some(chosen);
-                                    }
-                                });
-                        }
-
-                        if is_custom_dir
-                            && ui
-                                .add_enabled(
-                                    !is_downloading,
-                                    egui::Button::new(text_regular(
-                                        "Reset",
-                                        11.5,
-                                        theme.text_muted,
-                                    ))
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .min_size(egui::vec2(54.0, 27.0)),
-                                )
-                                .clicked()
-                        {
-                            self.apply_storage_dir(default_model_dir());
-                        }
-                    });
-                    }
-                });
-                    });
-
-                // 4. Footer
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.config.minimize_to_tray_on_close,
-                                text_regular("Minimize to tray on close", 12.0, theme.text_muted),
-                            )
-                            .changed()
-                        {
-                            self.save_current_config();
-                        }
-
-                        ui.add_space(10.0);
-
-                        if ui
-                            .checkbox(
-                                &mut self.config.show_notifications,
-                                text_regular("Notifications", 12.0, theme.text_muted),
-                            )
-                            .on_hover_text(
-                                "Show silent Windows notifications when On/Off or Highlight mode changes",
-                            )
-                            .changed()
-                        {
-                            self.shared_show_notifications
-                                .store(self.config.show_notifications, Ordering::Relaxed);
-                            self.save_current_config();
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(text_semibold(
-                                        "Hide to Tray",
-                                        12.0,
-                                        theme.text_muted,
-                                    ))
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                if let Some(shell) = self.shell.as_ref() {
-                                    shell.hide_window();
-                                }
-                            }
-                        });
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(
-                                &mut self.config.show_diff_popup,
-                                text_regular("Diff popup", 12.0, theme.text_muted),
-                            )
-                            .on_hover_text(
-                                "Show a brief floating word-diff popup after Live Fix (auto-dismisses when you type, press Esc, or click away)",
-                            )
-                            .changed()
-                        {
-                            self.shared_show_diff_popup
-                                .store(self.config.show_diff_popup, Ordering::Relaxed);
-                            self.save_current_config();
-                        }
-
-                        ui.add_space(10.0);
-
-                        ui.add_enabled_ui(self.config.show_diff_popup, |ui| {
-                            ui.label(text_regular("Auto-dismiss:", 12.0, theme.text_muted));
-                            let mut changed = false;
-                            let combo_resp = egui::ComboBox::from_id_salt("diff_popup_dismiss")
-                                .width(104.0)
-                                .selected_text(text_regular(
-                                    self.config.diff_popup_dismiss.label(),
-                                    12.0,
-                                    theme.text_primary,
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for &opt in DIFF_POPUP_DISMISS_OPTIONS {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.config.diff_popup_dismiss,
-                                                opt,
-                                                opt.label(),
-                                            )
-                                            .changed()
+                                        .clicked()
                                         {
-                                            changed = true;
+                                            let _ = self.ctrl_tx.send(CtrlCmd::CancelDownload);
                                         }
                                     }
-                                });
-                            combo_resp.response.on_hover_text(
-                                "How long before the diff popup closes on its own. Choose Never to keep it open until you type, press Esc, click outside, or switch windows.",
+                                    _ => {}
+                                }
+                            });
+                        }
+
+                        // 2b. Compact Quick Toggles & Status Card
+                        card_frame(&theme).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
+
+                            let is_fixing = matches!(phase, AppPhase::Fixing { .. });
+                            let hl_resp = inline_switch_row(
+                                ui,
+                                &theme,
+                                egui::Id::new("fix_highlighted_only_switch"),
+                                "Fix highlighted text only",
+                                self.config.fix_highlighted_only,
+                                !is_fixing,
+                            )
+                            .on_hover_text(
+                                "When on, skips Ctrl+A and only corrects text you have highlighted",
                             );
-                            if changed {
-                                self.shared_diff_popup_dismiss.store(
-                                    self.config.diff_popup_dismiss.encode_u32(),
-                                    Ordering::Relaxed,
-                                );
+                            if hl_resp.clicked() {
+                                self.config.fix_highlighted_only =
+                                    !self.config.fix_highlighted_only;
+                                self.shared_highlighted_only
+                                    .store(self.config.fix_highlighted_only, Ordering::Relaxed);
+                                self.save_current_config();
+                                if self.config.show_notifications {
+                                    if let Some(sh) = self.shell.as_ref() {
+                                        notify_highlight_mode(
+                                            sh,
+                                            self.config.fix_highlighted_only,
+                                            is_on,
+                                        );
+                                    }
+                                }
+                            }
+
+                            hairline_divider(ui, &theme);
+
+                            let wrong_word_hover = if model_supports_wrong_words {
+                                "Uses sentence context to fix muscle-memory wrong words, homophones, and accidentally skipped missing words without rephrasing"
+                            } else {
+                                "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model in Settings to enable"
+                            };
+                            let wrong_word_resp = inline_switch_row(
+                                ui,
+                                &theme,
+                                egui::Id::new("fix_wrong_words_switch"),
+                                "Fix wrong words (context)",
+                                self.config.fix_wrong_words && model_supports_wrong_words,
+                                !is_fixing && model_supports_wrong_words,
+                            )
+                            .on_hover_text(wrong_word_hover);
+                            if wrong_word_resp.clicked() {
+                                self.config.fix_wrong_words = !self.config.fix_wrong_words;
+                                self.shared_fix_wrong_words
+                                    .store(self.config.fix_wrong_words, Ordering::Relaxed);
                                 self.save_current_config();
                             }
+
+                            if matches!(phase, AppPhase::Fixing { .. }) {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(text_regular(&notice, 11.5, theme.text_muted));
+                                });
+                            } else if !is_downloading {
+                                ui.label(text_regular(&notice, 11.5, theme.text_muted));
+                            }
+
+                            if let Some(err_msg) = error.as_deref() {
+                                self.render_error_banner(ui, &theme, err_msg);
+                            }
                         });
-                    });
-                });
+
+                        // 2c. Auto-Scaling Last Fix Diff Card
+                        self.render_last_fix_diff_card(
+                            ui,
+                            ctx,
+                            &theme,
+                            last_fix.as_ref(),
+                            is_on,
+                            cached_size.is_some(),
+                        );
+
+                        // 2d. Minimal Bottom Footer
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.horizontal(|ui| {
+                                let fix_shortcut =
+                                    format!("Fix: {}", self.config.hotkey.display_label());
+                                if ui
+                                    .add(
+                                        egui::Button::new(text_regular(
+                                            fix_shortcut,
+                                            11.5,
+                                            theme.text_muted,
+                                        ))
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Open Hotkeys in Settings")
+                                    .clicked()
+                                {
+                                    self.open_settings(SettingsTab::Hotkeys);
+                                }
+
+                                ui.label(text_regular("·", 11.5, theme.text_subtle));
+
+                                let model_short = if let Some(preset) =
+                                    preset_for_url(normalized_preview.as_deref())
+                                {
+                                    preset.label.to_string()
+                                } else if let Some(norm) = normalized_preview.as_deref() {
+                                    shorten_middle(&display_model_name(norm), 22)
+                                } else {
+                                    "Custom model".to_string()
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(text_regular(
+                                            model_short,
+                                            11.5,
+                                            theme.text_muted,
+                                        ))
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Open Models & Storage in Settings")
+                                    .clicked()
+                                {
+                                    self.open_settings(SettingsTab::Models);
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(text_semibold(
+                                                    "Hide to Tray",
+                                                    12.0,
+                                                    theme.text_muted,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(shell) = self.shell.as_ref() {
+                                                shell.hide_window();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
                     }
                     ActiveTab::ReviewDocs => {
                         self.render_review_docs_tab(
@@ -3761,10 +4315,23 @@ impl eframe::App for KeyboardLlmApp {
                             model_supports_rewrite_clarity,
                         );
                     }
-                    ActiveTab::IgnoreWords => {
-                        self.render_ignore_words_tab(ui, &theme);
-                    }
                 }
             });
+
+        if self.settings_open {
+            self.render_settings_modal(
+                ctx,
+                &theme,
+                &phase,
+                error.as_deref(),
+                cached_size,
+                part_size,
+                normalized_preview.as_deref(),
+                is_different_from_active,
+                is_compute_changed,
+                doc_busy,
+                was_recording_hotkey,
+            );
+        }
     }
 }

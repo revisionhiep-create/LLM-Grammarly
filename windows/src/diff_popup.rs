@@ -47,17 +47,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SPI_GETWORKAREA, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::config::DiffPopupDismiss;
 use crate::doc_review::{compute_word_diff, DiffOp};
 
-const MAX_SNIPPET_CHARS: usize = 280;
-const POPUP_MAX_WIDTH_DIP: i32 = 430;
-const POPUP_MIN_WIDTH_DIP: i32 = 270;
-const POPUP_MAX_LINES: usize = 5;
+const POPUP_MAX_WIDTH_DIP: i32 = 520;
+const POPUP_MIN_WIDTH_DIP: i32 = 300;
 
 const TIMER_ID: usize = 1;
 const ESC_HOTKEY_ID: i32 = 9001;
@@ -79,32 +78,20 @@ pub struct DiffSegment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactDiff {
+pub struct DiffPage {
     pub segments: Vec<DiffSegment>,
+    pub change_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactDiff {
+    pub pages: Vec<DiffPage>,
     pub change_count: usize,
     pub duration_ms: u64,
 }
 
 fn normalize_for_popup(s: &str) -> String {
     s.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
-}
-
-fn word_chunk_ranges(s: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut start: Option<usize> = None;
-    for (idx, ch) in s.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(st) = start.take() {
-                ranges.push((st, idx));
-            }
-        } else if start.is_none() {
-            start = Some(idx);
-        }
-    }
-    if let Some(st) = start {
-        ranges.push((st, s.len()));
-    }
-    ranges
 }
 
 fn push_segment(out: &mut Vec<DiffSegment>, kind: DiffSegmentKind, text: &str) {
@@ -147,110 +134,149 @@ fn emit_trimmed_edit_segment(out: &mut Vec<DiffSegment>, kind: DiffSegmentKind, 
     }
 }
 
-pub fn build_compact_diff_runs(original: &str, fixed: &str) -> CompactDiff {
-    let orig_norm = normalize_for_popup(original);
-    let fixed_norm = normalize_for_popup(fixed);
-    let ops = compute_word_diff(&orig_norm, &fixed_norm);
+fn split_nonempty_paragraphs(s: &str) -> Vec<&str> {
+    s.split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
 
+fn count_meaningful_hunks(ops: &[DiffOp]) -> usize {
     let mut change_count = 0usize;
     let mut in_change = false;
-    for op in &ops {
+    let mut hunk_has_non_ws = false;
+    for op in ops {
         match op {
-            DiffOp::Equal(_) => in_change = false,
-            DiffOp::Delete(_) | DiffOp::Insert(_) => {
-                if !in_change {
+            DiffOp::Equal(_) => {
+                if in_change && hunk_has_non_ws {
                     change_count += 1;
-                    in_change = true;
+                }
+                in_change = false;
+                hunk_has_non_ws = false;
+            }
+            DiffOp::Delete(s) | DiffOp::Insert(s) => {
+                in_change = true;
+                if !s.trim().is_empty() {
+                    hunk_has_non_ws = true;
                 }
             }
         }
     }
-
-    if change_count == 0 {
-        return CompactDiff {
-            segments: Vec::new(),
-            change_count: 0,
-            duration_ms: 0,
-        };
+    if in_change && hunk_has_non_ws {
+        change_count += 1;
     }
+    change_count
+}
 
+pub fn build_paragraph_diffs(
+    original: &str,
+    fixed: &str,
+) -> (Vec<(usize, Vec<DiffOp>, usize)>, usize, usize) {
+    let orig_lines = original.replace("\r\n", "\n").replace('\r', "\n");
+    let fixed_lines = fixed.replace("\r\n", "\n").replace('\r', "\n");
+    let orig_paras = split_nonempty_paragraphs(&orig_lines);
+    let fixed_paras = split_nonempty_paragraphs(&fixed_lines);
+    let total_paragraphs = orig_paras.len().max(fixed_paras.len()).max(1);
+
+    let pairs: Vec<(usize, String, String)> = if orig_paras.is_empty() && fixed_paras.is_empty() {
+        vec![(1, normalize_for_popup(original), normalize_for_popup(fixed))]
+    } else if orig_paras.len() == fixed_paras.len() {
+        orig_paras
+            .iter()
+            .zip(fixed_paras.iter())
+            .enumerate()
+            .map(|(i, (o, f))| (i + 1, normalize_for_popup(o), normalize_for_popup(f)))
+            .collect()
+    } else {
+        let min_len = orig_paras.len().min(fixed_paras.len());
+        let mut prefix = 0usize;
+        while prefix < min_len && orig_paras[prefix].trim() == fixed_paras[prefix].trim() {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < (min_len - prefix)
+            && orig_paras[orig_paras.len() - 1 - suffix].trim()
+                == fixed_paras[fixed_paras.len() - 1 - suffix].trim()
+        {
+            suffix += 1;
+        }
+        let mid_orig = &orig_paras[prefix..orig_paras.len() - suffix];
+        let mid_fixed = &fixed_paras[prefix..fixed_paras.len() - suffix];
+        if mid_orig.is_empty() && mid_fixed.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                prefix + 1,
+                normalize_for_popup(&mid_orig.join(" ")),
+                normalize_for_popup(&mid_fixed.join(" ")),
+            )]
+        }
+    };
+
+    let mut changed = Vec::new();
+    let mut total_changes = 0usize;
+    for (para_num, orig_p, fixed_p) in pairs {
+        if orig_p.trim() == fixed_p.trim() {
+            continue;
+        }
+        let ops = compute_word_diff(&orig_p, &fixed_p);
+        let changes = count_meaningful_hunks(&ops);
+        if changes > 0 {
+            total_changes += changes;
+            changed.push((para_num, ops, changes));
+        }
+    }
+    (changed, total_paragraphs, total_changes)
+}
+
+fn segments_from_ops(ops: &[DiffOp]) -> Vec<DiffSegment> {
     let mut segments: Vec<DiffSegment> = Vec::new();
-    let last_idx = ops.len().saturating_sub(1);
-    for (idx, op) in ops.iter().enumerate() {
+    for op in ops {
         match op {
-            DiffOp::Equal(s) => {
-                let chunks = word_chunk_ranges(s);
-                let is_leading = idx == 0;
-                let is_trailing = idx == last_idx;
-                if is_leading && chunks.len() > 4 {
-                    let keep_from = chunks[chunks.len() - 3].0;
-                    push_segment(&mut segments, DiffSegmentKind::Ellipsis, "… ");
-                    push_segment(&mut segments, DiffSegmentKind::Equal, &s[keep_from..]);
-                } else if is_trailing && chunks.len() > 4 {
-                    let keep_to = chunks[2].1;
-                    push_segment(&mut segments, DiffSegmentKind::Equal, &s[..keep_to]);
-                    push_segment(&mut segments, DiffSegmentKind::Ellipsis, " …");
-                } else if !is_leading && !is_trailing && chunks.len() > 7 {
-                    let first_to = chunks[2].1;
-                    let last_from = chunks[chunks.len() - 3].0;
-                    push_segment(&mut segments, DiffSegmentKind::Equal, &s[..first_to]);
-                    push_segment(&mut segments, DiffSegmentKind::Ellipsis, " … ");
-                    push_segment(&mut segments, DiffSegmentKind::Equal, &s[last_from..]);
-                } else {
-                    push_segment(&mut segments, DiffSegmentKind::Equal, s);
-                }
-            }
+            DiffOp::Equal(s) => push_segment(&mut segments, DiffSegmentKind::Equal, s),
             DiffOp::Delete(s) => emit_trimmed_edit_segment(&mut segments, DiffSegmentKind::Delete, s),
             DiffOp::Insert(s) => emit_trimmed_edit_segment(&mut segments, DiffSegmentKind::Insert, s),
         }
     }
+    segments
+}
 
-    if !segments
-        .iter()
-        .any(|s| matches!(s.kind, DiffSegmentKind::Delete | DiffSegmentKind::Insert))
-    {
+pub fn build_compact_diff_runs(original: &str, fixed: &str) -> CompactDiff {
+    let (changed_paras, _total_paras, total_changes) = build_paragraph_diffs(original, fixed);
+    if changed_paras.is_empty() || total_changes == 0 {
         return CompactDiff {
-            segments: Vec::new(),
+            pages: Vec::new(),
             change_count: 0,
             duration_ms: 0,
         };
     }
 
-    let mut capped: Vec<DiffSegment> = Vec::with_capacity(segments.len());
-    let mut used_chars = 0usize;
-    let mut truncated = false;
-    for seg in segments {
-        let len_chars = seg.text.chars().count();
-        if used_chars + len_chars <= MAX_SNIPPET_CHARS {
-            used_chars += len_chars;
-            push_segment(&mut capped, seg.kind, &seg.text);
-        } else {
-            let avail = MAX_SNIPPET_CHARS.saturating_sub(used_chars);
-            if used_chars == 0 {
-                let prefix: String = seg.text.chars().take(MAX_SNIPPET_CHARS).collect();
-                push_segment(&mut capped, seg.kind, prefix.trim_end());
-                truncated = true;
-            } else if seg.kind == DiffSegmentKind::Equal && avail > 2 {
-                let prefix: String = seg.text.chars().take(avail).collect();
-                let trimmed = prefix.trim_end();
-                if !trimmed.is_empty() {
-                    push_segment(&mut capped, DiffSegmentKind::Equal, trimmed);
-                }
-                truncated = true;
-            } else {
-                truncated = true;
-            }
-            break;
+    let mut pages = Vec::new();
+    for (_para_num, ops, para_changes) in changed_paras {
+        let segments = segments_from_ops(&ops);
+        if !segments
+            .iter()
+            .any(|s| matches!(s.kind, DiffSegmentKind::Delete | DiffSegmentKind::Insert))
+        {
+            continue;
         }
-    }
-    if truncated {
-        push_segment(&mut capped, DiffSegmentKind::Ellipsis, " …");
+        pages.push(DiffPage {
+            segments,
+            change_count: para_changes.max(1),
+        });
     }
 
-    let duration_ms = (4000u64 + (change_count.saturating_sub(1) as u64) * 600).clamp(4000, 8000);
+    if pages.is_empty() {
+        return CompactDiff {
+            pages: Vec::new(),
+            change_count: 0,
+            duration_ms: 0,
+        };
+    }
+
+    let duration_ms = (4000u64 + (total_changes.saturating_sub(1) as u64) * 600).clamp(4000, 8000);
     CompactDiff {
-        segments: capped,
-        change_count,
+        pages,
+        change_count: total_changes,
         duration_ms,
     }
 }
@@ -270,7 +296,7 @@ pub struct DiffPopupHandle {
 }
 
 impl DiffPopupHandle {
-    pub fn new() -> Self {
+    pub fn new(on_expand: Arc<dyn Fn() + Send + Sync>) -> Self {
         let pending_show = Arc::new(Mutex::new(None));
         let pending_thread = Arc::clone(&pending_show);
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -278,7 +304,7 @@ impl DiffPopupHandle {
         let join = thread::Builder::new()
             .name("diff-popup".to_string())
             .spawn(move || {
-                popup_thread_main(pending_thread, ready_tx);
+                popup_thread_main(pending_thread, on_expand, ready_tx);
             })
             .ok();
 
@@ -307,7 +333,7 @@ impl DiffPopupHandle {
             return;
         }
         let diff = build_compact_diff_runs(&original, &fixed);
-        if diff.change_count == 0 || diff.segments.is_empty() {
+        if diff.change_count == 0 || diff.pages.is_empty() {
             return;
         }
         let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
@@ -443,20 +469,27 @@ impl PopupPalette {
 
 struct PopupState {
     pending_show: Arc<Mutex<Option<ShowRequest>>>,
+    on_expand: Arc<dyn Fn() + Send + Sync>,
     visible: bool,
     dark_mode: bool,
     original_text: String,
     diff: CompactDiff,
+    page_index: usize,
     source_hwnd: HWND,
     shown_at: Instant,
     last_tick: Instant,
     remaining_ms: Option<u64>,
     was_hovered: bool,
     copied_until: Option<Instant>,
+    last_wheel_flip: Option<Instant>,
     raw_input_active: bool,
     esc_hotkey_active: bool,
     timer_active: bool,
+    prev_btn_rect: RECT,
+    next_btn_rect: RECT,
+    page_label_rect: RECT,
     copy_btn_rect: RECT,
+    expand_btn_rect: RECT,
     close_btn_rect: RECT,
     placed_runs: Vec<PlacedRun>,
     popup_size: (i32, i32),
@@ -464,28 +497,38 @@ struct PopupState {
 }
 
 impl PopupState {
-    fn new(pending_show: Arc<Mutex<Option<ShowRequest>>>) -> Self {
+    fn new(
+        pending_show: Arc<Mutex<Option<ShowRequest>>>,
+        on_expand: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             pending_show,
+            on_expand,
             visible: false,
             dark_mode: true,
             original_text: String::new(),
             diff: CompactDiff {
-                segments: Vec::new(),
+                pages: Vec::new(),
                 change_count: 0,
                 duration_ms: 0,
             },
+            page_index: 0,
             source_hwnd: HWND::default(),
             shown_at: now,
             last_tick: now,
             remaining_ms: None,
             was_hovered: false,
             copied_until: None,
+            last_wheel_flip: None,
             raw_input_active: false,
             esc_hotkey_active: false,
             timer_active: false,
+            prev_btn_rect: RECT::default(),
+            next_btn_rect: RECT::default(),
+            page_label_rect: RECT::default(),
             copy_btn_rect: RECT::default(),
+            expand_btn_rect: RECT::default(),
             close_btn_rect: RECT::default(),
             placed_runs: Vec::new(),
             popup_size: (320, 96),
@@ -628,6 +671,9 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
     let pill_pad_x = scale_px(4, dpi);
     let max_body_w = scale_px(POPUP_MAX_WIDTH_DIP, dpi) - pad_x * 2;
     let min_win_w = scale_px(POPUP_MIN_WIDTH_DIP, dpi);
+    let work = monitor_work_area_for(state.source_hwnd, None);
+    let max_panel_h = ((work.bottom - work.top) * 3 / 4).max(scale_px(260, dpi));
+    let max_body_h = (max_panel_h - pad_top - header_h - body_gap - pad_bottom).max(scale_px(120, dpi));
 
     let hdc = windows::Win32::Graphics::Gdi::GetDC(hwnd);
     let mem_dc = CreateCompatibleDC(hdc);
@@ -636,18 +682,55 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
     let font_bold = make_ui_font(scale_px(13, dpi), true, false);
     let font_strike = make_ui_font(scale_px(13, dpi), false, true);
 
-    let header_left = if state.diff.change_count == 1 {
-        "1 fix · Ctrl+Z to undo".to_string()
+    let total_pages = state.diff.pages.len().max(1);
+    if state.page_index >= total_pages {
+        state.page_index = 0;
+    }
+
+    let count_lbl = if state.diff.change_count == 1 {
+        "1 fix".to_string()
     } else {
-        format!("{} fixes · Ctrl+Z to undo", state.diff.change_count)
+        format!("{} fixes", state.diff.change_count)
+    };
+    let header_left = if total_pages > 1 {
+        count_lbl
+    } else {
+        format!("{count_lbl} · Ctrl+Z to undo")
     };
     let (hdr_left_w, _) = measure_text(mem_dc, font_hdr, &header_left);
     let (copy_w, _) = measure_text(mem_dc, font_hdr, "Copy original");
-    let copy_btn_w = copy_w + scale_px(16, dpi);
+    let copy_btn_w = copy_w + scale_px(14, dpi);
+    let expand_btn_w = scale_px(22, dpi);
     let close_btn_w = scale_px(22, dpi);
-    let min_header_w = scale_px(14, dpi) + hdr_left_w + scale_px(16, dpi) + copy_btn_w + scale_px(6, dpi) + close_btn_w;
+    let btn_gap = scale_px(5, dpi);
 
-    let words = split_for_wrapping(&state.diff.segments);
+    let nav_arrow_w = scale_px(20, dpi);
+    let page_lbl = format!("{}/{}", state.page_index + 1, total_pages);
+    let (page_lbl_w_raw, _) = measure_text(mem_dc, font_hdr, &page_lbl);
+    let page_lbl_w = page_lbl_w_raw + scale_px(6, dpi);
+    let pager_total_w = if total_pages > 1 {
+        nav_arrow_w + scale_px(2, dpi) + page_lbl_w + scale_px(2, dpi) + nav_arrow_w + scale_px(8, dpi)
+    } else {
+        0
+    };
+
+    let min_header_w = scale_px(14, dpi)
+        + hdr_left_w
+        + scale_px(10, dpi)
+        + pager_total_w
+        + copy_btn_w
+        + btn_gap
+        + expand_btn_w
+        + btn_gap
+        + close_btn_w;
+
+    let page_segments: &[DiffSegment] = state
+        .diff
+        .pages
+        .get(state.page_index)
+        .map(|p| p.segments.as_slice())
+        .unwrap_or(&[]);
+    let words = split_for_wrapping(page_segments);
     let mut lines: Vec<Vec<(String, DiffSegmentKind, i32, i32)>> = vec![Vec::new()];
     let mut line_widths: Vec<i32> = vec![0];
     let mut line_h = scale_px(18, dpi);
@@ -673,7 +756,8 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
         let advance = tw + extra;
         let cur_w = *line_widths.last().unwrap_or(&0);
         if cur_w > 0 && word.text != " " && cur_w + advance > max_body_w {
-            if lines.len() >= POPUP_MAX_LINES {
+            let next_body_h = (lines.len() as i32 + 1) * (line_h + line_gap) - line_gap;
+            if next_body_h > max_body_h {
                 if let Some(last_line) = lines.last_mut() {
                     let (ew, eh) = measure_text(mem_dc, font_body, " …");
                     line_h = line_h.max(eh + scale_px(2, dpi));
@@ -750,13 +834,47 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
         right: close_r,
         bottom: pad_top + header_h,
     };
-    let copy_r = state.close_btn_rect.left - scale_px(6, dpi);
+    let expand_r = state.close_btn_rect.left - btn_gap;
+    state.expand_btn_rect = RECT {
+        left: expand_r - expand_btn_w,
+        top: pad_top,
+        right: expand_r,
+        bottom: pad_top + header_h,
+    };
+    let copy_r = state.expand_btn_rect.left - btn_gap;
     state.copy_btn_rect = RECT {
         left: copy_r - copy_btn_w,
         top: pad_top,
         right: copy_r,
         bottom: pad_top + header_h,
     };
+    if total_pages > 1 {
+        let next_r = state.copy_btn_rect.left - scale_px(8, dpi);
+        state.next_btn_rect = RECT {
+            left: next_r - nav_arrow_w,
+            top: pad_top,
+            right: next_r,
+            bottom: pad_top + header_h,
+        };
+        let lbl_r = state.next_btn_rect.left - scale_px(2, dpi);
+        state.page_label_rect = RECT {
+            left: lbl_r - page_lbl_w,
+            top: pad_top,
+            right: lbl_r,
+            bottom: pad_top + header_h,
+        };
+        let prev_r = state.page_label_rect.left - scale_px(2, dpi);
+        state.prev_btn_rect = RECT {
+            left: prev_r - nav_arrow_w,
+            top: pad_top,
+            right: prev_r,
+            bottom: pad_top + header_h,
+        };
+    } else {
+        state.prev_btn_rect = RECT::default();
+        state.page_label_rect = RECT::default();
+        state.next_btn_rect = RECT::default();
+    }
 
     let _ = DeleteObject(HGDIOBJ(font_hdr.0));
     let _ = DeleteObject(HGDIOBJ(font_body.0));
@@ -977,13 +1095,16 @@ unsafe fn hide_popup(hwnd: HWND, state: &mut PopupState) {
         state.visible = false;
     }
     state.original_text.clear();
+    state.page_index = 0;
     state.remaining_ms = None;
     state.copied_until = None;
+    state.last_wheel_flip = None;
 }
 
 unsafe fn show_popup(hwnd: HWND, state: &mut PopupState, req: ShowRequest) {
     state.original_text = req.original;
     state.diff = req.diff;
+    state.page_index = 0;
     state.dark_mode = req.dark_mode;
     state.source_hwnd = if req.source_hwnd != 0 {
         HWND(req.source_hwnd as *mut c_void)
@@ -993,6 +1114,7 @@ unsafe fn show_popup(hwnd: HWND, state: &mut PopupState, req: ShowRequest) {
     state.remaining_ms = req.auto_dismiss_ms;
     state.was_hovered = false;
     state.copied_until = None;
+    state.last_wheel_flip = None;
 
     compute_popup_layout(hwnd, state);
     let (w, h) = state.popup_size;
@@ -1098,6 +1220,12 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let font_bold = make_ui_font(scale_px(13, dpi), true, false);
     let font_strike = make_ui_font(scale_px(13, dpi), false, true);
 
+    let total_pages = state.diff.pages.len().max(1);
+    let left_edge_limit = if total_pages > 1 {
+        state.prev_btn_rect.left - scale_px(6, dpi)
+    } else {
+        state.copy_btn_rect.left - scale_px(6, dpi)
+    };
     let count_lbl = if state.diff.change_count == 1 {
         "1 fix".to_string()
     } else {
@@ -1106,7 +1234,7 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let mut count_rc = RECT {
         left: pad_x + dot_d + scale_px(7, dpi),
         top: pad_top,
-        right: state.copy_btn_rect.left - scale_px(6, dpi),
+        right: left_edge_limit,
         bottom: pad_top + scale_px(24, dpi),
     };
     let old_font = SelectObject(mem_dc, HGDIOBJ(font_hdr.0));
@@ -1120,36 +1248,67 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     );
     let (cw_count, _) = measure_text(mem_dc, font_hdr, &count_lbl);
 
-    let mut hint_rc = RECT {
-        left: count_rc.left + cw_count + scale_px(8, dpi),
-        top: pad_top,
-        right: state.copy_btn_rect.left - scale_px(6, dpi),
-        bottom: pad_top + scale_px(24, dpi),
-    };
-    if hint_rc.right > hint_rc.left + scale_px(30, dpi) {
-        SelectObject(mem_dc, HGDIOBJ(font_hdr_muted.0));
-        SetTextColor(mem_dc, pal.text_muted);
-        let mut w_hint = wide_slice("· Ctrl+Z to undo");
-        let _ = DrawTextW(
-            mem_dc,
-            &mut w_hint,
-            &mut hint_rc,
-            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
+    if total_pages <= 1 {
+        let mut hint_rc = RECT {
+            left: count_rc.left + cw_count + scale_px(8, dpi),
+            top: pad_top,
+            right: left_edge_limit,
+            bottom: pad_top + scale_px(24, dpi),
+        };
+        if hint_rc.right > hint_rc.left + scale_px(30, dpi) {
+            SelectObject(mem_dc, HGDIOBJ(font_hdr_muted.0));
+            SetTextColor(mem_dc, pal.text_muted);
+            let mut w_hint = wide_slice("· Ctrl+Z to undo");
+            let _ = DrawTextW(
+                mem_dc,
+                &mut w_hint,
+                &mut hint_rc,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
     }
 
-    // Buttons: Copy original + Close
+    // Buttons: Optional Pager (‹ 1/N ›) + Copy original + Expand (↗) + Close (×)
     let btn_brush = CreateSolidBrush(pal.btn_bg);
     let btn_pen = CreatePen(PS_SOLID, 1, pal.btn_border);
     let op2 = SelectObject(mem_dc, HGDIOBJ(btn_pen.0));
     let ob2 = SelectObject(mem_dc, HGDIOBJ(btn_brush.0));
     let rad = scale_px(6, dpi);
+    if total_pages > 1 {
+        let _ = RoundRect(
+            mem_dc,
+            state.prev_btn_rect.left,
+            state.prev_btn_rect.top,
+            state.prev_btn_rect.right,
+            state.prev_btn_rect.bottom,
+            rad,
+            rad,
+        );
+        let _ = RoundRect(
+            mem_dc,
+            state.next_btn_rect.left,
+            state.next_btn_rect.top,
+            state.next_btn_rect.right,
+            state.next_btn_rect.bottom,
+            rad,
+            rad,
+        );
+    }
     let _ = RoundRect(
         mem_dc,
         state.copy_btn_rect.left,
         state.copy_btn_rect.top,
         state.copy_btn_rect.right,
         state.copy_btn_rect.bottom,
+        rad,
+        rad,
+    );
+    let _ = RoundRect(
+        mem_dc,
+        state.expand_btn_rect.left,
+        state.expand_btn_rect.top,
+        state.expand_btn_rect.right,
+        state.expand_btn_rect.bottom,
         rad,
         rad,
     );
@@ -1168,6 +1327,53 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let _ = DeleteObject(HGDIOBJ(btn_pen.0));
 
     SelectObject(mem_dc, HGDIOBJ(font_hdr.0));
+    if total_pages > 1 {
+        SetTextColor(
+            mem_dc,
+            if state.page_index > 0 {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+        );
+        let mut w_prev = wide_slice("‹");
+        let mut prc = state.prev_btn_rect;
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_prev,
+            &mut prc,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+
+        SetTextColor(mem_dc, pal.text_muted);
+        let page_lbl = format!("{}/{}", state.page_index + 1, total_pages);
+        let mut w_pl = wide_slice(&page_lbl);
+        let mut plrc = state.page_label_rect;
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_pl,
+            &mut plrc,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+
+        SetTextColor(
+            mem_dc,
+            if state.page_index + 1 < total_pages {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+        );
+        let mut w_next = wide_slice("›");
+        let mut nrc = state.next_btn_rect;
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_next,
+            &mut nrc,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+
     SetTextColor(mem_dc, pal.text_primary);
     let copy_label = if state.copied_until.is_some() {
         "Copied!"
@@ -1184,6 +1390,15 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     );
 
     SetTextColor(mem_dc, pal.text_muted);
+    let mut w_exp = wide_slice("↗");
+    let mut exp_rc = state.expand_btn_rect;
+    let _ = DrawTextW(
+        mem_dc,
+        &mut w_exp,
+        &mut exp_rc,
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+    );
+
     let mut w_close = wide_slice("×");
     let mut cls_rc = state.close_btn_rect;
     let _ = DrawTextW(
@@ -1260,6 +1475,53 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let _ = EndPaint(hwnd, &ps);
 }
 
+unsafe fn step_popup_page(hwnd: HWND, state: &mut PopupState, delta: i32) {
+    let total = state.diff.pages.len();
+    if total <= 1 {
+        return;
+    }
+    let next = if delta < 0 {
+        state.page_index.saturating_sub(1)
+    } else {
+        (state.page_index + 1).min(total - 1)
+    };
+    if next == state.page_index {
+        return;
+    }
+
+    let mut cur_rc = RECT::default();
+    let has_cur = GetWindowRect(hwnd, &mut cur_rc).is_ok();
+    state.page_index = next;
+    if let Some(rem) = state.remaining_ms {
+        state.remaining_ms = Some(rem.max(3000));
+    }
+
+    compute_popup_layout(hwnd, state);
+    let (w, h) = state.popup_size;
+    let work = monitor_work_area_for(state.source_hwnd, has_cur.then_some(cur_rc));
+    let margin = scale_px(12, state.dpi);
+    let (mut x, mut y) = if has_cur {
+        (cur_rc.left, cur_rc.top)
+    } else {
+        compute_popup_origin(state.source_hwnd, w, h, state.dpi)
+    };
+    let max_x = (work.right - margin - w).max(work.left + margin);
+    let max_y = (work.bottom - margin - h).max(work.top + margin);
+    x = x.clamp(work.left + margin, max_x);
+    y = y.clamp(work.top + margin, max_y);
+
+    let _ = SetWindowPos(
+        hwnd,
+        HWND(-1isize as *mut c_void), // HWND_TOPMOST
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE,
+    );
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1282,8 +1544,18 @@ unsafe extern "system" fn popup_wnd_proc(
                         x: pt.x - client.left,
                         y: pt.y - client.top,
                     };
+                    let total_pages = state.diff.pages.len();
+                    let on_prev = total_pages > 1
+                        && state.page_index > 0
+                        && PtInRect(&state.prev_btn_rect, rel).as_bool();
+                    let on_next = total_pages > 1
+                        && state.page_index + 1 < total_pages
+                        && PtInRect(&state.next_btn_rect, rel).as_bool();
                     let on_btn = PtInRect(&state.copy_btn_rect, rel).as_bool()
-                        || PtInRect(&state.close_btn_rect, rel).as_bool();
+                        || PtInRect(&state.expand_btn_rect, rel).as_bool()
+                        || PtInRect(&state.close_btn_rect, rel).as_bool()
+                        || on_prev
+                        || on_next;
                     if let Ok(cur) = LoadCursorW(None, if on_btn { IDC_HAND } else { IDC_ARROW }) {
                         SetCursor(cur);
                         return LRESULT(1);
@@ -1330,13 +1602,35 @@ unsafe extern "system" fn popup_wnd_proc(
                 let pt = POINT { x, y };
                 if PtInRect(&state.close_btn_rect, pt).as_bool() {
                     hide_popup(hwnd, state);
+                } else if PtInRect(&state.expand_btn_rect, pt).as_bool() {
+                    let cb = Arc::clone(&state.on_expand);
+                    hide_popup(hwnd, state);
+                    cb();
                 } else if PtInRect(&state.copy_btn_rect, pt).as_bool() {
                     let _ = crate::hotkey::write_clipboard_text(&state.original_text);
                     state.copied_until = Some(Instant::now() + Duration::from_millis(700));
                     let _ = InvalidateRect(hwnd, None, false);
+                } else if state.diff.pages.len() > 1 && PtInRect(&state.prev_btn_rect, pt).as_bool() {
+                    step_popup_page(hwnd, state, -1);
+                } else if state.diff.pages.len() > 1 && PtInRect(&state.next_btn_rect, pt).as_bool() {
+                    step_popup_page(hwnd, state, 1);
                 }
             }
             LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                if state.visible && state.diff.pages.len() > 1 {
+                    let delta = ((wparam.0 >> 16) as u16) as i16;
+                    if delta != 0 {
+                        step_popup_page(hwnd, state, if delta < 0 { 1 } else { -1 });
+                        state.last_wheel_flip = Some(Instant::now());
+                        return LRESULT(0);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => LRESULT(0),
         WM_TIMER => {
@@ -1414,6 +1708,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                         } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
                             let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
+                            const RI_MOUSE_WHEEL_FLAG: u32 = 0x0400;
                             let click_down = (btn_flags
                                 & (RI_MOUSE_LEFT_BUTTON_DOWN
                                     | RI_MOUSE_RIGHT_BUTTON_DOWN
@@ -1427,6 +1722,29 @@ unsafe extern "system" fn popup_wnd_proc(
                                     && !PtInRect(&rc, pt).as_bool()
                                 {
                                     hide_popup(hwnd, state);
+                                }
+                            } else if (btn_flags & RI_MOUSE_WHEEL_FLAG) != 0
+                                && state.diff.pages.len() > 1
+                                && state
+                                    .last_wheel_flip
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
+                            {
+                                let mut pt = POINT::default();
+                                let mut rc = RECT::default();
+                                if GetCursorPos(&mut pt).is_ok()
+                                    && GetWindowRect(hwnd, &mut rc).is_ok()
+                                    && PtInRect(&rc, pt).as_bool()
+                                {
+                                    let delta =
+                                        raw.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                    if delta != 0 {
+                                        step_popup_page(
+                                            hwnd,
+                                            state,
+                                            if delta < 0 { 1 } else { -1 },
+                                        );
+                                        state.last_wheel_flip = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
@@ -1457,7 +1775,11 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
-fn popup_thread_main(pending_show: Arc<Mutex<Option<ShowRequest>>>, ready_tx: mpsc::Sender<isize>) {
+fn popup_thread_main(
+    pending_show: Arc<Mutex<Option<ShowRequest>>>,
+    on_expand: Arc<dyn Fn() + Send + Sync>,
+    ready_tx: mpsc::Sender<isize>,
+) {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let _com_guard = com_ok.then_some(ComGuard);
@@ -1502,7 +1824,7 @@ fn popup_thread_main(pending_show: Arc<Mutex<Option<ShowRequest>>>, ready_tx: mp
             }
         };
 
-        let boxed = Box::new(PopupState::new(pending_show));
+        let boxed = Box::new(PopupState::new(pending_show, on_expand));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
         apply_rounded_corners(hwnd);
 
@@ -1520,8 +1842,16 @@ fn popup_thread_main(pending_show: Arc<Mutex<Option<ShowRequest>>>, ready_tx: mp
 mod tests {
     use super::*;
 
-    fn rendered(diff: &CompactDiff) -> String {
-        diff.segments.iter().map(|s| s.text.as_str()).collect()
+    fn rendered_page(page: &DiffPage) -> String {
+        page.segments.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn rendered_all(diff: &CompactDiff) -> String {
+        diff.pages
+            .iter()
+            .map(rendered_page)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -1532,35 +1862,37 @@ mod tests {
         );
         assert_eq!(d.change_count, 2);
         assert_eq!(d.duration_ms, 4600);
-        assert!(d
+        assert_eq!(d.pages.len(), 1);
+        assert!(d.pages[0]
             .segments
             .iter()
             .any(|s| s.kind == DiffSegmentKind::Insert && s.text == "send"));
-        assert!(d
+        assert!(d.pages[0]
             .segments
             .iter()
             .any(|s| s.kind == DiffSegmentKind::Delete && s.text == "tonite"));
-        assert!(d
+        assert!(d.pages[0]
             .segments
             .iter()
             .any(|s| s.kind == DiffSegmentKind::Insert && s.text == "tonight"));
     }
 
     #[test]
-    fn compact_diff_collapses_long_unchanged_context_with_ellipsis() {
+    fn compact_diff_keeps_full_single_paragraph_without_truncation() {
         let orig = "one two three four five six seven teh report eight nine ten eleven twelve thirteen fourteen fifteen sixteen dog seventeen eighteen nineteen twenty twentyone";
         let fix = "one two three four five six seven the report eight nine ten eleven twelve thirteen fourteen fifteen sixteen cat seventeen eighteen nineteen twenty twentyone";
         let d = build_compact_diff_runs(orig, fix);
-        let text = rendered(&d);
+        assert_eq!(d.pages.len(), 1);
+        let text = rendered_page(&d.pages[0]);
         assert_eq!(d.change_count, 2);
-        assert!(text.starts_with("… "));
-        assert!(text.ends_with(" …"));
-        assert!(text.contains(" … "));
-        assert!(!text.contains("eleven twelve"));
+        assert!(!text.contains('…'));
+        assert!(text.contains("one two three"));
+        assert!(text.contains("eleven twelve"));
+        assert!(text.contains("twenty twentyone"));
     }
 
     #[test]
-    fn compact_diff_caps_very_long_diffs_and_scales_duration() {
+    fn compact_diff_keeps_all_edits_of_long_single_paragraph_on_one_page_and_scales_duration() {
         let mut orig = Vec::new();
         let mut fix = Vec::new();
         for i in 0..40 {
@@ -1568,9 +1900,11 @@ mod tests {
             fix.push(format!("word{i}"));
         }
         let d = build_compact_diff_runs(&orig.join(" "), &fix.join(" "));
-        let text = rendered(&d);
-        assert!(text.chars().count() <= MAX_SNIPPET_CHARS + 4);
-        assert!(text.ends_with(" …"));
+        assert_eq!(d.pages.len(), 1);
+        let all = rendered_page(&d.pages[0]);
+        assert!(!all.contains('…'));
+        assert!(all.contains("word0"));
+        assert!(all.contains("word39"));
         assert!(d.duration_ms <= 8000 && d.duration_ms >= 4000);
     }
 
@@ -1578,7 +1912,7 @@ mod tests {
     fn compact_diff_returns_zero_changes_for_identical_text() {
         let d = build_compact_diff_runs("No changes needed.", "No changes needed.");
         assert_eq!(d.change_count, 0);
-        assert!(d.segments.is_empty());
+        assert!(d.pages.is_empty());
         assert_eq!(d.duration_ms, 0);
     }
 
@@ -1588,9 +1922,9 @@ mod tests {
             "Set power pdf as  default printer",
             "Set Power PDF as the default printer",
         );
-        let text = rendered(&d);
+        let text = rendered_all(&d);
         assert!(!text.contains("  "), "unexpected double space in {text:?}");
-        assert!(d
+        assert!(d.pages[0]
             .segments
             .iter()
             .any(|s| s.kind == DiffSegmentKind::Insert && s.text == "the"));
@@ -1600,7 +1934,65 @@ mod tests {
     fn compact_diff_skips_pure_whitespace_only_changes() {
         let d = build_compact_diff_runs("hello  world", "hello world");
         assert_eq!(d.change_count, 0);
-        assert!(d.segments.is_empty());
+        assert!(d.pages.is_empty());
         assert_eq!(d.duration_ms, 0);
+    }
+
+    #[test]
+    fn compact_diff_splits_three_long_paragraphs_into_separate_pages_with_edits() {
+        let filler: String = (0..180)
+            .map(|i| format!("token{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p1_orig = format!("First paragraph has teh mistake and {filler}");
+        let p1_fix = format!("First paragraph has the mistake and {filler}");
+        let p2_same = format!("Second paragraph is completely unchanged {filler}");
+        let p3_orig = format!("{filler} and third paragraph is broke.");
+        let p3_fix = format!("{filler} and third paragraph is broken.");
+
+        let orig = format!("{p1_orig}\n\n{p2_same}\n\n{p3_orig}");
+        let fix = format!("{p1_fix}\n\n{p2_same}\n\n{p3_fix}");
+
+        let (para_diffs, total_paras, total_changes) = build_paragraph_diffs(&orig, &fix);
+        assert_eq!(total_paras, 3);
+        assert_eq!(para_diffs.len(), 2);
+        assert_eq!(para_diffs[0].0, 1);
+        assert_eq!(para_diffs[1].0, 3);
+        assert_eq!(total_changes, 2);
+
+        let d = build_compact_diff_runs(&orig, &fix);
+        assert_eq!(d.pages.len(), 2);
+        assert!(d.pages[0]
+            .segments
+            .iter()
+            .any(|s| s.kind == DiffSegmentKind::Insert && s.text == "the"));
+        assert!(rendered_page(&d.pages[0]).contains("token179"));
+        assert!(d.pages[1]
+            .segments
+            .iter()
+            .any(|s| s.kind == DiffSegmentKind::Insert && s.text == "broken"));
+        assert!(rendered_page(&d.pages[1]).contains("token0"));
+    }
+
+    #[test]
+    fn compact_diff_keeps_large_single_paragraph_on_one_page_and_handles_mismatched_counts() {
+        let mut orig_words = Vec::new();
+        let mut fix_words = Vec::new();
+        for i in 0..90 {
+            orig_words.push(format!("alpha{i}"));
+            fix_words.push(format!("beta{i}"));
+        }
+        let d_huge = build_compact_diff_runs(&orig_words.join(" "), &fix_words.join(" "));
+        assert_eq!(d_huge.pages.len(), 1);
+        let all_huge = rendered_page(&d_huge.pages[0]);
+        assert!(all_huge.contains("beta0"));
+        assert!(all_huge.contains("beta89"));
+
+        let d_mismatch = build_compact_diff_runs(
+            "Same opening line.\n\nBroken first line.\nBroken second line.\n\nSame ending line.",
+            "Same opening line.\n\nFixed merged line.\n\nSame ending line.",
+        );
+        assert!(!d_mismatch.pages.is_empty());
+        assert!(rendered_all(&d_mismatch).contains("Fixed"));
     }
 }
