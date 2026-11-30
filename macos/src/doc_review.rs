@@ -378,7 +378,7 @@ fn detect_fence_open(line: &str) -> Option<(char, usize)> {
         return None;
     }
     let count = stripped.chars().take_while(|&c| c == first).count();
-    if count >= 3 {
+    if count >= 3 && (first != '`' || !stripped[count..].contains('`')) {
         Some((first, count))
     } else {
         None
@@ -1013,5 +1013,13 @@ mod tests {
         assert_eq!(doc.stats(), (2, 1, 0, 0));
         assert_eq!(doc.items[0].decision, ReviewDecision::Pending);
         assert_eq!(doc.items[1].decision, ReviewDecision::Accepted);
+    }
+
+    #[test]
+    fn markdown_inline_triple_backtick_span_at_line_start_does_not_open_fence() {
+        let md = "``` `foo` ``` is an inline example.\n\nThis secnd paragraph must still be reviewed.\n";
+        let (_pieces, items) = parse_markdown_pieces(md);
+        assert_eq!(items.len(), 2);
+        assert!(items[1].original.contains("secnd paragraph"));
     }
 }

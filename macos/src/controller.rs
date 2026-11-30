@@ -69,6 +69,7 @@ pub struct SharedState {
     pub active_compute_mode: Option<ComputeMode>,
     pub force_quit: bool,
     pub download_cancel: Option<Arc<AtomicBool>>,
+    pub doc_review_cancel: Option<Arc<AtomicBool>>,
     pub picked_folder: Option<PathBuf>,
     pub hotkey_revert: Option<HotkeyBinding>,
     pub toggle_power_hotkey_revert: Option<Option<HotkeyBinding>>,
@@ -88,6 +89,7 @@ impl Default for SharedState {
             active_compute_mode: None,
             force_quit: false,
             download_cancel: None,
+            doc_review_cancel: None,
             picked_folder: None,
             hotkey_revert: None,
             toggle_power_hotkey_revert: None,
@@ -459,7 +461,10 @@ pub fn controller_loop(
                 }
             }
             CtrlCmd::UpdateHotkey(new_binding) => {
-                let is_on = state.lock().unwrap().phase.is_on();
+                let (is_on, is_busy) = {
+                    let s = state.lock().unwrap();
+                    (s.phase.is_on(), s.phase.is_busy())
+                };
                 if is_on {
                     match hotkey.enable(new_binding) {
                         Ok(()) => {
@@ -480,7 +485,7 @@ pub fn controller_loop(
                                     new_binding.display_label()
                                 );
                             }
-                            sync_shell(true, false, None);
+                            sync_shell(true, is_busy, None);
                         }
                         Err(e) => {
                             let _ = hotkey.enable(registered_hotkey);
@@ -492,7 +497,7 @@ pub fn controller_loop(
                             if let Some(sh) = shell.as_ref() {
                                 sh.set_hotkey_label(registered_hotkey.display_label());
                             }
-                            sync_shell(true, false, None);
+                            sync_shell(true, is_busy, None);
                         }
                     }
                 } else {
@@ -500,7 +505,7 @@ pub fn controller_loop(
                     if let Some(sh) = shell.as_ref() {
                         sh.set_hotkey_label(new_binding.display_label());
                     }
-                    sync_shell(false, false, None);
+                    sync_shell(false, is_busy, None);
                 }
             }
             CtrlCmd::UpdateTogglePowerHotkey(next_binding) => {
@@ -602,13 +607,18 @@ pub fn controller_loop(
                                         registered_hotkey = active_hk;
                                         {
                                             let mut s = state.lock().unwrap();
+                                            let backend_desc = prev_backend_desc
+                                                .unwrap_or_else(|| "CPU".to_string());
                                             s.phase = AppPhase::On {
-                                                backend_desc: prev_backend_desc
-                                                    .unwrap_or_else(|| "CPU".to_string()),
+                                                backend_desc: backend_desc.clone(),
                                             };
                                             if was_cancelled {
                                                 s.notice = "Download cancelled".to_string();
                                             } else {
+                                                s.notice = format!(
+                                                    "{backend_desc} · Ready ({})",
+                                                    active_hk.display_label()
+                                                );
                                                 s.error = Some(msg);
                                             }
                                         }
@@ -928,6 +938,11 @@ pub fn controller_loop(
                                     backend_desc: backend_desc.clone(),
                                 };
                             }
+                            let backend_desc = match &s.phase {
+                                AppPhase::On { backend_desc } => backend_desc.clone(),
+                                _ => "Model".to_string(),
+                            };
+                            s.notice = format!("{backend_desc} · Fix failed");
                             s.error = Some(err);
                             true
                         } else {
@@ -988,6 +1003,9 @@ pub fn controller_loop(
                     if let Some(c) = s.download_cancel.as_ref() {
                         c.store(true, Ordering::Relaxed);
                     }
+                    if let Some(c) = s.doc_review_cancel.as_ref() {
+                        c.store(true, Ordering::Relaxed);
+                    }
                 }
                 diff_popup.dismiss();
                 hotkey.disable();
@@ -1005,6 +1023,9 @@ pub fn controller_loop(
                     let mut s = state.lock().unwrap();
                     s.force_quit = true;
                     if let Some(c) = s.download_cancel.as_ref() {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(c) = s.doc_review_cancel.as_ref() {
                         c.store(true, Ordering::Relaxed);
                     }
                 }

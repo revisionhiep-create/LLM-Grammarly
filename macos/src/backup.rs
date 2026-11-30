@@ -86,9 +86,20 @@ pub fn check_file_not_locked(path: &Path) -> Result<()> {
                     lock_file.display()
                 );
             }
-            // Microsoft Word for Mac creates `~$` replacing the first 2 characters when the name is >= 8 chars.
-            if fname.chars().count() >= 8 {
-                let truncated: String = fname.chars().skip(2).collect();
+            let stem_len = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            let skip_chars = if stem_len >= 8 {
+                2
+            } else if stem_len == 7 {
+                1
+            } else {
+                0
+            };
+            if skip_chars > 0 {
+                let truncated: String = fname.chars().skip(skip_chars).collect();
                 let alt_lock = parent.join(format!("~${truncated}"));
                 if alt_lock.exists() && fs::metadata(&alt_lock).is_ok_and(|m| m.len() < 512) {
                     bail!(
@@ -241,25 +252,47 @@ pub fn create_backup(src: &Path, backup_dir: &Path) -> Result<PathBuf> {
 fn create_backup_with_stamp(src: &Path, backup_dir: &Path, stamp: &str) -> Result<PathBuf> {
     fs::create_dir_all(backup_dir)
         .with_context(|| format!("Failed to create backup directory {}", backup_dir.display()))?;
-    let src_len = fs::metadata(src)
+    let mut inp = File::open(src)
+        .with_context(|| format!("Failed to open source file {} for backup", src.display()))?;
+    let src_len = inp
+        .metadata()
         .with_context(|| format!("Failed to inspect source file {}", src.display()))?
         .len();
 
     let dest = next_backup_path(backup_dir, src, stamp);
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest)
-        .with_context(|| format!("Failed to create backup file {}", dest.display()))?;
-    let mut inp = File::open(src)
-        .with_context(|| format!("Failed to open source file {} for backup", src.display()))?;
-    let copied = std::io::copy(&mut inp, &mut out)
-        .with_context(|| format!("Failed to copy {} to backup {}", src.display(), dest.display()))?;
-    out.flush()?;
-    out.sync_all()?;
-    drop(out);
+    let write_res = (|| -> Result<u64> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .with_context(|| format!("Failed to create backup file {}", dest.display()))?;
+        let copy_res = (|| -> Result<u64> {
+            let copied = std::io::copy(&mut inp, &mut out).with_context(|| {
+                format!("Failed to copy {} to backup {}", src.display(), dest.display())
+            })?;
+            out.flush()?;
+            out.sync_all()?;
+            Ok(copied)
+        })();
+        drop(out);
+        copy_res
+    })();
 
-    let dest_len = fs::metadata(&dest)?.len();
+    let copied = match write_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&dest);
+            return Err(e);
+        }
+    };
+
+    let dest_len = match fs::metadata(&dest) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            let _ = fs::remove_file(&dest);
+            return Err(e.into());
+        }
+    };
     if copied != src_len || dest_len != src_len {
         let _ = fs::remove_file(&dest);
         bail!(

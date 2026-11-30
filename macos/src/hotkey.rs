@@ -894,9 +894,11 @@ fn run_fix_pipeline(
             }
         }
         Err(err) => {
-            if let Some(prev) = &prev_clipboard {
-                let _ = restore_clipboard_snapshot(prev);
-            }
+            dismiss_selection_and_restore(
+                is_same_frontmost(pid_before),
+                fix_highlighted_only,
+                prev_clipboard.as_ref(),
+            );
             notify(HotkeyEvent::FixError(err.to_string()));
         }
     }

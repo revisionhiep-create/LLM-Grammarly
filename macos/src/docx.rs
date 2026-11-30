@@ -40,8 +40,13 @@ fn is_w_tag(name: &[u8], expected_local: &[u8]) -> bool {
     }
 }
 
-fn make_run_key(hyperlink_depth: usize, ins_depth: usize, rpr: &[u8]) -> Vec<u8> {
-    let mut key = format!("h{hyperlink_depth}:i{ins_depth}\0").into_bytes();
+fn make_run_key(
+    boundary_epoch: usize,
+    hyperlink_depth: usize,
+    ins_depth: usize,
+    rpr: &[u8],
+) -> Vec<u8> {
+    let mut key = format!("b{boundary_epoch}:h{hyperlink_depth}:i{ins_depth}\0").into_bytes();
     key.extend_from_slice(rpr);
     key
 }
@@ -115,6 +120,7 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
     let mut fld_simple_depth = 0usize;
     let mut hyperlink_depth = 0usize;
     let mut ins_depth = 0usize;
+    let mut boundary_epoch = 0usize;
     let mut in_run = false;
     let mut rpr_depth = 0usize;
     let mut current_rpr: Vec<u8> = Vec::new();
@@ -157,8 +163,16 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     }
                 } else if is_w_tag(name_bytes, b"hyperlink") {
                     hyperlink_depth += 1;
+                    boundary_epoch += 1;
                 } else if is_w_tag(name_bytes, b"ins") {
                     ins_depth += 1;
+                    boundary_epoch += 1;
+                } else if is_w_tag(name_bytes, b"commentRangeStart")
+                    || is_w_tag(name_bytes, b"commentRangeEnd")
+                    || is_w_tag(name_bytes, b"bookmarkStart")
+                    || is_w_tag(name_bytes, b"bookmarkEnd")
+                {
+                    boundary_epoch += 1;
                 } else if is_w_tag(name_bytes, b"r") {
                     in_run = true;
                     current_rpr.clear();
@@ -182,6 +196,11 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     || is_w_tag(name_bytes, b"object")
                     || is_w_tag(name_bytes, b"footnoteReference")
                     || is_w_tag(name_bytes, b"endnoteReference")
+                    || is_w_tag(name_bytes, b"sym")
+                    || is_w_tag(name_bytes, b"noBreakHyphen")
+                    || is_w_tag(name_bytes, b"softHyphen")
+                    || is_w_tag(name_bytes, b"ptab")
+                    || is_w_tag(name_bytes, b"commentReference")
                 {
                     if let Some(p) = para_stack.last_mut() {
                         p.flush_segment(&mut segments);
@@ -205,6 +224,12 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                             _ => {}
                         }
                     }
+                } else if is_w_tag(name_bytes, b"commentRangeStart")
+                    || is_w_tag(name_bytes, b"commentRangeEnd")
+                    || is_w_tag(name_bytes, b"bookmarkStart")
+                    || is_w_tag(name_bytes, b"bookmarkEnd")
+                {
+                    boundary_epoch += 1;
                 } else if is_w_tag(name_bytes, b"t") {
                     if let Some(p) = para_stack.last_mut() {
                         let t_idx = p.next_t_index;
@@ -215,7 +240,12 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                                 t_index: t_idx,
                                 byte_start: pos,
                                 byte_end: pos,
-                                rpr_key: make_run_key(hyperlink_depth, ins_depth, &current_rpr),
+                                rpr_key: make_run_key(
+                                    boundary_epoch,
+                                    hyperlink_depth,
+                                    ins_depth,
+                                    &current_rpr,
+                                ),
                             });
                         }
                     }
@@ -227,6 +257,11 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     || is_w_tag(name_bytes, b"object")
                     || is_w_tag(name_bytes, b"footnoteReference")
                     || is_w_tag(name_bytes, b"endnoteReference")
+                    || is_w_tag(name_bytes, b"sym")
+                    || is_w_tag(name_bytes, b"noBreakHyphen")
+                    || is_w_tag(name_bytes, b"softHyphen")
+                    || is_w_tag(name_bytes, b"ptab")
+                    || is_w_tag(name_bytes, b"commentReference")
                 {
                     if let Some(p) = para_stack.last_mut() {
                         p.flush_segment(&mut segments);
@@ -264,7 +299,12 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                                 t_index: t_idx,
                                 byte_start: start,
                                 byte_end: end,
-                                rpr_key: make_run_key(hyperlink_depth, ins_depth, &current_rpr),
+                                rpr_key: make_run_key(
+                                    boundary_epoch,
+                                    hyperlink_depth,
+                                    ins_depth,
+                                    &current_rpr,
+                                ),
                             });
                         }
                         active_t_buf.clear();
@@ -274,8 +314,10 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     current_rpr.clear();
                 } else if is_w_tag(name_bytes, b"hyperlink") {
                     hyperlink_depth = hyperlink_depth.saturating_sub(1);
+                    boundary_epoch += 1;
                 } else if is_w_tag(name_bytes, b"ins") {
                     ins_depth = ins_depth.saturating_sub(1);
+                    boundary_epoch += 1;
                 } else if is_w_tag(name_bytes, b"del") || is_w_tag(name_bytes, b"delText") {
                     del_depth = del_depth.saturating_sub(1);
                 } else if is_w_tag(name_bytes, b"fldSimple") {
@@ -760,5 +802,44 @@ mod tests {
         assert!(patched_str.contains("<w:hyperlink><w:r><w:t xml:space=\"preserve\">example</w:t></w:r></w:hyperlink>"));
         assert!(patched_str.contains("<w:r><w:t xml:space=\"preserve\">See </w:t></w:r><w:hyperlink>"));
         assert!(patched_str.contains("</w:hyperlink><w:r><w:t xml:space=\"preserve\"> now.</w:t></w:r>"));
+    }
+
+    #[test]
+    fn docx_preserves_adjacent_hyperlinks_comments_and_inline_symbols() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:hyperlink><w:r><w:t xml:space="preserve">First </w:t></w:r></w:hyperlink><w:hyperlink><w:r><w:t>seccond</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>wrold</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:t> today.</w:t></w:r></w:p>
+    <w:p><w:r><w:t xml:space="preserve">Tolerance is </w:t></w:r><w:r><w:sym w:font="Symbol" w:char="F0B1"/></w:r><w:r><w:t xml:space="preserve"> 5 persent.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+        let doc = parse_document_xml(xml).unwrap();
+        assert_eq!(doc.segments.len(), 4);
+        assert!(doc.segments[0].has_mixed_formatting);
+        assert!(doc.segments[1].has_mixed_formatting);
+        assert_eq!(doc.segments[2].text, "Tolerance is ");
+        assert_eq!(doc.segments[3].text, " 5 persent.");
+
+        let mut replacements = HashMap::new();
+        replacements.insert(
+            (doc.segments[0].para_index, doc.segments[0].seg_index),
+            "First second".to_string(),
+        );
+        replacements.insert(
+            (doc.segments[1].para_index, doc.segments[1].seg_index),
+            "Hello world today.".to_string(),
+        );
+        replacements.insert(
+            (doc.segments[3].para_index, doc.segments[3].seg_index),
+            " 5 percent.".to_string(),
+        );
+
+        let patched = patch_document_xml(xml, &doc, &replacements).unwrap();
+        let patched_str = String::from_utf8(patched).unwrap();
+        assert!(patched_str.contains("<w:hyperlink><w:r><w:t xml:space=\"preserve\">First </w:t></w:r></w:hyperlink><w:hyperlink><w:r><w:t xml:space=\"preserve\">second</w:t></w:r></w:hyperlink>"));
+        assert!(patched_str.contains("<w:commentRangeStart w:id=\"1\"/><w:r><w:t xml:space=\"preserve\">world</w:t></w:r><w:commentRangeEnd w:id=\"1\"/>"));
+        assert!(patched_str.contains("<w:sym w:font=\"Symbol\" w:char=\"F0B1\"/></w:r><w:r><w:t xml:space=\"preserve\"> 5 percent.</w:t></w:r>"));
     }
 }

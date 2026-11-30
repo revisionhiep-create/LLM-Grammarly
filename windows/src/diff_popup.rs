@@ -70,6 +70,37 @@ const UIA_CARET_TIMEOUT: Duration = Duration::from_millis(120);
 const UIA_CONNECT_TIMEOUT_MS: u32 = 120;
 const UIA_TRANSACTION_TIMEOUT_MS: u32 = 200;
 
+const WHEEL_DELTA_STEP: i32 = 120;
+const WHEEL_FLIP_COOLDOWN: Duration = Duration::from_millis(120);
+const RAW_WHEEL_DEDUP_WINDOW: Duration = Duration::from_millis(80);
+
+fn consume_wheel_delta(
+    accum: &mut i32,
+    last_flip: &mut Option<Instant>,
+    delta: i16,
+    now: Instant,
+) -> Option<i32> {
+    if delta == 0 {
+        return None;
+    }
+    if last_flip.is_some_and(|t| now.saturating_duration_since(t) < WHEEL_FLIP_COOLDOWN) {
+        *accum = 0;
+        return None;
+    }
+    if (*accum > 0 && delta < 0) || (*accum < 0 && delta > 0) {
+        *accum = 0;
+    }
+    *accum = accum.saturating_add(delta as i32);
+    if accum.abs() >= WHEEL_DELTA_STEP {
+        let step = if *accum < 0 { 1 } else { -1 };
+        *accum = 0;
+        *last_flip = Some(now);
+        Some(step)
+    } else {
+        None
+    }
+}
+
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -707,6 +738,8 @@ struct PopupState {
     was_hovered: bool,
     copied_until: Option<Instant>,
     last_wheel_flip: Option<Instant>,
+    last_raw_wheel_at: Option<Instant>,
+    wheel_accum: i32,
     raw_input_active: bool,
     esc_hotkey_active: bool,
     timer_active: bool,
@@ -748,6 +781,8 @@ impl PopupState {
             was_hovered: false,
             copied_until: None,
             last_wheel_flip: None,
+            last_raw_wheel_at: None,
+            wheel_accum: 0,
             raw_input_active: false,
             esc_hotkey_active: false,
             timer_active: false,
@@ -1362,6 +1397,8 @@ unsafe fn hide_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>) {
         state.remaining_ms = None;
         state.copied_until = None;
         state.last_wheel_flip = None;
+        state.last_raw_wheel_at = None;
+        state.wheel_accum = 0;
         was_visible
     };
     if should_hide_window {
@@ -1396,6 +1433,8 @@ unsafe fn show_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>, req: Sho
         state.was_hovered = false;
         state.copied_until = None;
         state.last_wheel_flip = None;
+        state.last_raw_wheel_at = None;
+        state.wheel_accum = 0;
 
         compute_popup_layout(hwnd, &mut state);
         let (w, h) = state.popup_size;
@@ -1970,24 +2009,36 @@ unsafe fn dispatch_popup_msg(
         WM_MOUSEWHEEL => {
             if !state_ptr.is_null() {
                 let state_cell = &*state_ptr;
-                let wheel_step = {
+                let (handled, wheel_step) = {
                     let Ok(mut state) = state_cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
                     };
                     if state.visible && state.diff.pages.len() > 1 {
-                        let delta = ((wparam.0 >> 16) as u16) as i16;
-                        if delta != 0 {
-                            state.last_wheel_flip = Some(Instant::now());
-                            Some(if delta < 0 { 1 } else { -1 })
+                        let now = Instant::now();
+                        let from_raw = state
+                            .last_raw_wheel_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < RAW_WHEEL_DEDUP_WINDOW);
+                        if from_raw {
+                            (true, None)
                         } else {
-                            None
+                            let delta = ((wparam.0 >> 16) as u16) as i16;
+                            let s = &mut *state;
+                            let step = consume_wheel_delta(
+                                &mut s.wheel_accum,
+                                &mut s.last_wheel_flip,
+                                delta,
+                                now,
+                            );
+                            (true, step)
                         }
                     } else {
-                        None
+                        (false, None)
                     }
                 };
-                if let Some(step) = wheel_step {
-                    step_popup_page_cell(hwnd, state_cell, step);
+                if handled {
+                    if let Some(step) = wheel_step {
+                        step_popup_page_cell(hwnd, state_cell, step);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -2104,9 +2155,6 @@ unsafe fn dispatch_popup_msg(
                                     }
                                 } else if (btn_flags & RI_MOUSE_WHEEL_FLAG) != 0
                                     && state.diff.pages.len() > 1
-                                    && state
-                                        .last_wheel_flip
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
                                 {
                                     let mut pt = POINT::default();
                                     let mut rc = RECT::default();
@@ -2117,9 +2165,17 @@ unsafe fn dispatch_popup_msg(
                                         let delta =
                                             raw.data.mouse.Anonymous.Anonymous.usButtonData as i16;
                                         if delta != 0 {
-                                            state.last_wheel_flip = Some(Instant::now());
-                                            next_action =
-                                                InputAction::PageStep(if delta < 0 { 1 } else { -1 });
+                                            let now = Instant::now();
+                                            let s = &mut *state;
+                                            s.last_raw_wheel_at = Some(now);
+                                            if let Some(step) = consume_wheel_delta(
+                                                &mut s.wheel_accum,
+                                                &mut s.last_wheel_flip,
+                                                delta,
+                                                now,
+                                            ) {
+                                                next_action = InputAction::PageStep(step);
+                                            }
                                         }
                                     }
                                 }
@@ -2519,5 +2575,35 @@ mod tests {
             },
             None
         ));
+    }
+
+    #[test]
+    fn mouse_wheel_delta_steps_one_page_per_notch_and_debounces_duplicates() {
+        let mut accum = 0i32;
+        let mut last_flip = None;
+        let t0 = Instant::now();
+
+        // Single notch down (-120) advances exactly +1 page (e.g. 1 -> 2).
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -120, t0), Some(1));
+        assert_eq!(accum, 0);
+
+        // Immediate duplicate message within cooldown does NOT skip to page 3.
+        assert_eq!(
+            consume_wheel_delta(&mut accum, &mut last_flip, -120, t0 + Duration::from_millis(5)),
+            None
+        );
+
+        // Next notch after cooldown advances +1 page (2 -> 3).
+        let t1 = t0 + Duration::from_millis(150);
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -120, t1), Some(1));
+
+        // High-resolution sub-detent deltas accumulate until reaching a full notch.
+        let t2 = t1 + Duration::from_millis(150);
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, 40, t2), None);
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, 40, t2), None);
+        // Reversing direction resets prior partial accumulation.
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -60, t2), None);
+        assert_eq!(accum, -60);
+        assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -60, t2), Some(1));
     }
 }

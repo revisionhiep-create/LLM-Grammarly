@@ -1036,7 +1036,11 @@ pub fn check_output_sanity(
         }
     }
 
-    if (cand_lower.contains("should be \"") || cand_lower.contains("should be '"))
+    let introduced_double_quote_commentary =
+        cand_lower.contains("should be \"") && !orig.contains('"');
+    let introduced_single_quote_commentary =
+        cand_lower.contains("should be '") && !orig.contains('\'');
+    if (introduced_double_quote_commentary || introduced_single_quote_commentary)
         && !orig_lower.contains("should be")
     {
         return Some("model returned commentary");
@@ -1104,11 +1108,18 @@ fn infer_once(
     let spec = build_prompt_spec(mode, preserve_markdown, core_lf, &protected_terms);
     let prompt_tokens = tokenize_prompt(model, prompt_cfg, &spec, core_lf)?;
 
-    if prompt_tokens.len() + 64 >= n_ctx {
-        bail!("Selected text is too long ({} tokens)", prompt_tokens.len());
+    let input_tokens_count = vocab.tokenize(core_lf.as_bytes(), false, false).len().max(1);
+    let min_needed_output = if mode.uses_grammar_sanity_check() {
+        input_tokens_count + 32
+    } else {
+        (input_tokens_count * 4 / 5).max(32) + 32
+    };
+    if prompt_tokens.len() + min_needed_output > n_ctx {
+        bail!(
+            "Selected text is too long ({input_tokens_count} tokens); try a shorter selection or Review Docs"
+        );
     }
 
-    let input_tokens_count = vocab.tokenize(core_lf.as_bytes(), false, false).len().max(1);
     let remaining_ctx = n_ctx.saturating_sub(prompt_tokens.len());
     let max_new_tokens = ((input_tokens_count as f32 * 1.45).ceil() as usize)
         .max(64)
@@ -1120,6 +1131,7 @@ fn infer_once(
     let mut sampler = LlamaSampler::greedy();
     let mut n_cur = prompt_tokens.len() as i32;
     let mut output_bytes: Vec<u8> = Vec::with_capacity(core_lf.len() + 32);
+    let mut stopped_cleanly = false;
 
     for _ in 0..max_new_tokens {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1128,12 +1140,14 @@ fn infer_once(
 
         let token = sampler.sample(ctx, batch.n_tokens() - 1);
         if vocab.is_eog(token) {
+            stopped_cleanly = true;
             break;
         }
 
         vocab.token_to_piece_into(token, &mut output_bytes, true, None);
 
         if ends_with_stop_sequence(&output_bytes) {
+            stopped_cleanly = true;
             break;
         }
 
@@ -1142,6 +1156,10 @@ fn infer_once(
         n_cur += 1;
         ctx.decode(batch)
             .context("Failed to decode generated token")?;
+    }
+
+    if !stopped_cleanly {
+        bail!("Model output was truncated before finishing; try a shorter selection");
     }
 
     let raw_output = String::from_utf8_lossy(&output_bytes);
@@ -1614,6 +1632,22 @@ mod tests {
                 "<input_text_1>Keep <text>a</text> and <input_text>b</input_text>.</input_text_1>"
             ),
             Some("model echoed prompt tags")
+        );
+        assert_eq!(
+            check_output_sanity(
+                PromptMode::GrammarOnly,
+                "the status shoud be \"active\"",
+                "The status should be \"active\"."
+            ),
+            None
+        );
+        assert_eq!(
+            check_output_sanity(
+                PromptMode::GrammarOnly,
+                "Set power pdf as default",
+                "\"power pdf\" should be \"Power PDF\""
+            ),
+            Some("model returned commentary")
         );
     }
 }

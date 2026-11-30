@@ -108,6 +108,22 @@ static void run_on_main_sync(dispatch_block_t block) {
     }
 }
 
+@interface LlmMainCallGate : NSObject {
+@public
+    atomic_bool claimed;
+}
+@end
+
+@implementation LlmMainCallGate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        atomic_init(&self->claimed, false);
+    }
+    return self;
+}
+@end
+
 static bool run_on_main_with_timeout(int timeout_ms, dispatch_block_t block) {
     if (!block) {
         return false;
@@ -123,10 +139,13 @@ static bool run_on_main_with_timeout(int timeout_ms, dispatch_block_t block) {
     }
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    LlmMainCallGate *gate = [[LlmMainCallGate alloc] init];
     dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            if (!atomic_load(&g_shutting_down)) {
-                block();
+        if (!atomic_exchange(&gate->claimed, true)) {
+            @autoreleasepool {
+                if (!atomic_load(&g_shutting_down)) {
+                    block();
+                }
             }
         }
         dispatch_semaphore_signal(sem);
@@ -136,6 +155,7 @@ static bool run_on_main_with_timeout(int timeout_ms, dispatch_block_t block) {
     const int step_ms = 25;
     while (elapsed_ms < timeout_ms) {
         if (atomic_load(&g_shutting_down)) {
+            atomic_store(&gate->claimed, true);
             return false;
         }
         dispatch_time_t wait_until =
@@ -145,7 +165,12 @@ static bool run_on_main_with_timeout(int timeout_ms, dispatch_block_t block) {
         }
         elapsed_ms += step_ms;
     }
-    return false;
+
+    if (!atomic_exchange(&gate->claimed, true)) {
+        return false;
+    }
+    // Block had already claimed execution right as timeout elapsed; wait briefly for completion.
+    return dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC)) == 0;
 }
 
 static NSWindow *resolve_window(void *ns_view_ptr) {
@@ -403,27 +428,34 @@ void macos_tap_key(uint16_t keycode) {
 }
 
 int32_t macos_frontmost_pid(void) {
-    @autoreleasepool {
+    __block int32_t pid = 0;
+    run_on_main_with_timeout(500, ^{
         NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        return app != nil ? (int32_t)app.processIdentifier : 0;
-    }
+        pid = (app != nil) ? (int32_t)app.processIdentifier : 0;
+    });
+    return pid;
 }
 
 int64_t macos_clipboard_change_count(void) {
-    @autoreleasepool {
-        return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
-    }
+    __block int64_t count = -1;
+    run_on_main_with_timeout(500, ^{
+        count = (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+    });
+    return count;
 }
 
 char *macos_clipboard_read_text(void) {
-    @autoreleasepool {
+    __block char *res = NULL;
+    run_on_main_with_timeout(800, ^{
         NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (text == nil) {
-            return NULL;
+        if (text != nil) {
+            const char *utf8 = [text UTF8String];
+            if (utf8 != NULL) {
+                res = strdup(utf8);
+            }
         }
-        const char *utf8 = [text UTF8String];
-        return utf8 != NULL ? strdup(utf8) : NULL;
-    }
+    });
+    return res;
 }
 
 bool macos_clipboard_write_text(const char *utf8) {
@@ -431,13 +463,17 @@ bool macos_clipboard_write_text(const char *utf8) {
         return false;
     }
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
         NSString *str = [NSString stringWithUTF8String:utf8];
         if (str == nil) {
             return false;
         }
-        return [pb setString:str forType:NSPasteboardTypeString] ? true : false;
+        __block bool ok = false;
+        bool completed = run_on_main_with_timeout(800, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            ok = [pb setString:str forType:NSPasteboardTypeString] ? true : false;
+        });
+        return completed && ok;
     }
 }
 
@@ -450,10 +486,11 @@ void macos_free_bytes(uint8_t *ptr) {
 }
 
 void *macos_clipboard_snapshot(void) {
-    @autoreleasepool {
+    __block void *snap = NULL;
+    run_on_main_with_timeout(1200, ^{
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         if (pb == nil) {
-            return NULL;
+            return;
         }
         NSArray<NSPasteboardItem *> *items = [pb pasteboardItems];
         NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
@@ -466,7 +503,7 @@ void *macos_clipboard_snapshot(void) {
                 [NSMutableDictionary dictionary];
             for (NSPasteboardType type in item.types) {
                 NSData *data = [item dataForType:type];
-                if (data != nil && data.length > 0 && data.length <= maxBytes && totalBytes <= maxBytes - data.length) {
+                if (data != nil && data.length <= maxBytes && totalBytes <= maxBytes - data.length) {
                     totalBytes += data.length;
                     dict[type] = [data copy];
                 }
@@ -476,8 +513,9 @@ void *macos_clipboard_snapshot(void) {
             }
         }
 
-        return (void *)CFBridgingRetain([snapItems copy]);
-    }
+        snap = (void *)CFBridgingRetain([snapItems copy]);
+    });
+    return snap;
 }
 
 bool macos_clipboard_restore(void *snapshotPtr) {
@@ -485,29 +523,35 @@ bool macos_clipboard_restore(void *snapshotPtr) {
         return false;
     }
     @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (pb == nil) {
-            return false;
-        }
         NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
             (__bridge NSArray<NSDictionary<NSPasteboardType, NSData *> *> *)snapshotPtr;
-        [pb clearContents];
-        if (snapItems.count == 0) {
-            return true;
-        }
-        NSMutableArray<NSPasteboardItem *> *pbItems =
-            [NSMutableArray arrayWithCapacity:snapItems.count];
-        for (NSDictionary<NSPasteboardType, NSData *> *dict in snapItems) {
-            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
-            for (NSPasteboardType type in dict) {
-                NSData *data = dict[type];
-                if (data != nil) {
-                    [item setData:data forType:type];
-                }
+        __block bool ok = false;
+        bool completed = run_on_main_with_timeout(1200, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (pb == nil) {
+                ok = false;
+                return;
             }
-            [pbItems addObject:item];
-        }
-        return [pb writeObjects:pbItems] ? true : false;
+            [pb clearContents];
+            if (snapItems.count == 0) {
+                ok = true;
+                return;
+            }
+            NSMutableArray<NSPasteboardItem *> *pbItems =
+                [NSMutableArray arrayWithCapacity:snapItems.count];
+            for (NSDictionary<NSPasteboardType, NSData *> *dict in snapItems) {
+                NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+                for (NSPasteboardType type in dict) {
+                    NSData *data = dict[type];
+                    if (data != nil) {
+                        [item setData:data forType:type];
+                    }
+                }
+                [pbItems addObject:item];
+            }
+            ok = [pb writeObjects:pbItems] ? true : false;
+        });
+        return completed && ok;
     }
 }
 
@@ -533,21 +577,30 @@ uint8_t *macos_clipboard_read_type_bytes(
         if (uti == nil || uti.length == 0) {
             return NULL;
         }
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (pb == nil) {
+        __block uint8_t *res_buf = NULL;
+        __block size_t res_len = 0;
+        bool completed = run_on_main_with_timeout(800, ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            if (pb == nil) {
+                return;
+            }
+            NSData *data = [pb dataForType:uti];
+            if (data == nil || data.length == 0 || data.length > max_bytes) {
+                return;
+            }
+            uint8_t *buf = (uint8_t *)malloc(data.length);
+            if (buf == NULL) {
+                return;
+            }
+            memcpy(buf, data.bytes, data.length);
+            res_buf = buf;
+            res_len = (size_t)data.length;
+        });
+        if (!completed) {
             return NULL;
         }
-        NSData *data = [pb dataForType:uti];
-        if (data == nil || data.length == 0 || data.length > max_bytes) {
-            return NULL;
-        }
-        uint8_t *buf = (uint8_t *)malloc(data.length);
-        if (buf == NULL) {
-            return NULL;
-        }
-        memcpy(buf, data.bytes, data.length);
-        *out_len = (size_t)data.length;
-        return buf;
+        *out_len = res_len;
+        return res_buf;
     }
 }
 
@@ -576,25 +629,28 @@ static bool is_direct_image_uti(NSString *type) {
 }
 
 bool macos_clipboard_has_package_or_direct_image(bool allow_direct_image) {
-    @autoreleasepool {
+    __block bool found = false;
+    bool completed = run_on_main_with_timeout(800, ^{
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         if (pb == nil) {
-            return false;
+            return;
         }
         for (NSPasteboardItem *item in pb.pasteboardItems) {
             for (NSPasteboardType type in item.types) {
                 if ([type isEqualToString:@"com.apple.flat-rtfd"]
                     || [type isEqualToString:@"com.apple.rtfd"]
                     || [type isEqualToString:NSPasteboardTypeFileURL]) {
-                    return true;
+                    found = true;
+                    return;
                 }
                 if (allow_direct_image && is_direct_image_uti(type)) {
-                    return true;
+                    found = true;
+                    return;
                 }
             }
         }
-        return false;
-    }
+    });
+    return completed && found;
 }
 
 bool macos_shell_install(
@@ -1063,6 +1119,13 @@ static int32_t g_diff_source_pid = 0;
     if (g_diff_pages == nil || g_diff_pages.count <= 1) {
         return;
     }
+    if ([event momentumPhase] != NSEventPhaseNone) {
+        return;
+    }
+    NSEventPhase phase = [event phase];
+    if (phase == NSEventPhaseBegan || phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+        g_diff_scroll_accum = 0.0;
+    }
     CGFloat dy = [event scrollingDeltaY];
     if ([event hasPreciseScrollingDeltas]) {
         g_diff_scroll_accum += dy;
@@ -1381,7 +1444,7 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
 
     NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:attr];
     NSLayoutManager *lm = [[NSLayoutManager alloc] init];
-    NSTextContainer *tc = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(max_body_w, max_body_h)];
+    NSTextContainer *tc = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(max_body_w, CGFLOAT_MAX)];
     tc.lineFragmentPadding = 0.0;
     tc.maximumNumberOfLines = 0;
     tc.lineBreakMode = NSLineBreakByWordWrapping;
@@ -1519,9 +1582,14 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
     [body_view setSelectable:NO];
     [body_view setAllowsEditingTextAttributes:NO];
     [body_view setUsesSingleLineMode:NO];
-    [body_view setLineBreakMode:((used_rc.size.height + 4.0 > max_body_h) ? NSLineBreakByTruncatingTail : NSLineBreakByWordWrapping)];
+    [body_view setLineBreakMode:NSLineBreakByWordWrapping];
     [body_view setMaximumNumberOfLines:0];
     [body_view setPreferredMaxLayoutWidth:(panel_w - pad_x * 2.0)];
+    if ([body_view.cell isKindOfClass:[NSTextFieldCell class]]) {
+        NSTextFieldCell *cell = (NSTextFieldCell *)body_view.cell;
+        cell.wraps = YES;
+        cell.truncatesLastVisibleLine = (used_rc.size.height + 4.0 > max_body_h);
+    }
     body_view.frame = NSMakeRect(pad_x, pad_bottom, panel_w - pad_x * 2.0, body_h);
     [root addSubview:body_view];
 
@@ -1604,6 +1672,9 @@ void macos_diff_popup_show(
         }
 
         run_on_main_async(^{
+            if (atomic_load(&g_shutting_down)) {
+                return;
+            }
             dismiss_diff_popup_on_main();
 
             if (g_diff_target == nil) {
@@ -1631,10 +1702,12 @@ void macos_diff_popup_show(
             g_diff_shown_at = [[NSProcessInfo processInfo] systemUptime];
             g_diff_last_tick = g_diff_shown_at;
 
-            EventHotKeyID esc_hk_id = {kHotkeySignature, kDiffEscHotkeyId};
-            EventHotKeyRef esc_ref = NULL;
-            if (RegisterEventHotKey((UInt32)kVK_Escape, 0, esc_hk_id, GetApplicationEventTarget(), 0, &esc_ref) == noErr) {
-                g_diff_esc_hotkey_ref = esc_ref;
+            if (g_hotkey_handler_ref != NULL) {
+                EventHotKeyID esc_hk_id = {kHotkeySignature, kDiffEscHotkeyId};
+                EventHotKeyRef esc_ref = NULL;
+                if (RegisterEventHotKey((UInt32)kVK_Escape, 0, esc_hk_id, GetApplicationEventTarget(), 0, &esc_ref) == noErr) {
+                    g_diff_esc_hotkey_ref = esc_ref;
+                }
             }
 
             g_diff_event_monitor = [NSEvent

@@ -400,9 +400,89 @@ fn consume_moved_verbatim(moved_verbatim_out: &mut HashMap<&str, usize>, text: &
     })
 }
 
+fn expand_matching_edge_punct(
+    out_gap: &[OutToken<'_>],
+    used: &[bool],
+    mut a: usize,
+    mut b: usize,
+    prot_text: &str,
+) -> (usize, usize) {
+    let Some(prefix_end) = prot_text
+        .char_indices()
+        .find(|&(_, c)| is_word_char(c))
+        .map(|(i, _)| i)
+    else {
+        return (a, b);
+    };
+    let suffix_start = prot_text
+        .char_indices()
+        .rfind(|&(_, c)| is_word_char(c))
+        .map_or(prot_text.len(), |(i, c)| i + c.len_utf8());
+
+    let edge_prefix = &prot_text[..prefix_end];
+    if !edge_prefix.is_empty() {
+        let mut prefix_chars = edge_prefix.chars().rev();
+        let mut cand_a = a;
+        let mut matched_all = true;
+        for expected in &mut prefix_chars {
+            if cand_a == 0 {
+                matched_all = false;
+                break;
+            }
+            let prev = cand_a - 1;
+            if used[prev] || out_gap[prev].kind != TokKind::Punct {
+                matched_all = false;
+                break;
+            }
+            let mut tok_chars = out_gap[prev].text.chars();
+            if tok_chars.next() != Some(expected) || tok_chars.next().is_some() {
+                matched_all = false;
+                break;
+            }
+            cand_a = prev;
+        }
+        if matched_all {
+            a = cand_a;
+        }
+    }
+
+    let edge_suffix = &prot_text[suffix_start..];
+    if !edge_suffix.is_empty() {
+        let mut cand_b = b;
+        let mut matched_all = true;
+        for expected in edge_suffix.chars() {
+            let next = cand_b + 1;
+            if next >= out_gap.len() || used[next] || out_gap[next].kind != TokKind::Punct {
+                matched_all = false;
+                break;
+            }
+            let mut tok_chars = out_gap[next].text.chars();
+            if tok_chars.next() != Some(expected) || tok_chars.next().is_some() {
+                matched_all = false;
+                break;
+            }
+            cand_b = next;
+        }
+        if matched_all {
+            b = cand_b;
+        }
+    }
+
+    (a, b)
+}
+
+fn push_space_before_next_aligned_if_needed(result: &mut String, next_aligned: Option<&str>) {
+    let need_space = result.chars().next_back().is_some_and(is_word_char)
+        && next_aligned.is_some_and(|next| next.chars().next().is_some_and(is_word_char));
+    if need_space {
+        result.push(' ');
+    }
+}
+
 fn restore_gap(
     orig_gap: &[OrigToken<'_>],
     out_gap: &[OutToken<'_>],
+    next_aligned: Option<&str>,
     seen_protected: &HashSet<&str>,
     moved_verbatim_out: &mut HashMap<&str, usize>,
     result: &mut String,
@@ -455,21 +535,35 @@ fn restore_gap(
                     result.push(' ');
                 }
                 result.push_str(prot_text);
+                push_space_before_next_aligned_if_needed(result, next_aligned);
             } else {
-                for tok in &out_gap[..w_idx] {
+                let no_used = vec![false; out_gap.len()];
+                let (rep_a, rep_b) =
+                    expand_matching_edge_punct(out_gap, &no_used, w_idx, w_idx, prot_text);
+                for tok in &out_gap[..rep_a] {
                     result.push_str(tok.text);
                 }
                 result.push_str(prot_text);
-                for tok in &out_gap[w_idx + 1..] {
+                for tok in &out_gap[rep_b + 1..] {
                     result.push_str(tok.text);
                 }
             }
         } else {
+            let mut pushed_missing = false;
             if !consume_moved_verbatim(moved_verbatim_out, prot_text) {
+                let need_space = result.chars().next_back().is_some_and(is_word_char)
+                    && prot_text.chars().next().is_some_and(is_word_char);
+                if need_space {
+                    result.push(' ');
+                }
                 result.push_str(prot_text);
+                pushed_missing = true;
             }
             for tok in out_gap {
                 result.push_str(tok.text);
+            }
+            if pushed_missing && out_gap.is_empty() {
+                push_space_before_next_aligned_if_needed(result, next_aligned);
             }
         }
         return;
@@ -483,13 +577,14 @@ fn restore_gap(
     // Pass 1: Lock in all exact verbatim protected matches first before fuzzy matching.
     for &orig_idx in &protected_indices {
         let prot_text = orig_gap[orig_idx].text;
+        let exact_window = (tokenize_plain(prot_text).len() + 4).max(6);
         let mut exact_span: Option<(usize, usize)> = None;
         'outer: for a in 0..out_gap.len() {
             if used[a] {
                 continue;
             }
             let mut combined = String::new();
-            for b in a..out_gap.len().min(a + 6) {
+            for b in a..out_gap.len().min(a + exact_window) {
                 if used[b] {
                     break;
                 }
@@ -529,6 +624,7 @@ fn restore_gap(
 
         // Score single and joinable multi-token word candidates in out_gap.
         let prot_has_ws = prot_text.chars().any(char::is_whitespace);
+        let fuzzy_window = (tokenize_plain(prot_text).len() + 4).max(5);
         let mut best: Option<(f32, usize, usize)> = None;
 
         for a in 0..out_gap.len() {
@@ -537,7 +633,7 @@ fn restore_gap(
             }
             let mut combined_raw = String::new();
             let mut combined_no_ws = String::new();
-            let max_end = out_gap.len().min(a + 5);
+            let max_end = out_gap.len().min(a + fuzzy_window);
 
             for b in a..max_end {
                 if used[b] {
@@ -591,7 +687,8 @@ fn restore_gap(
             _ => None,
         };
 
-        if let Some((a, b)) = chosen {
+        if let Some((raw_a, raw_b)) = chosen {
+            let (a, b) = expand_matching_edge_punct(out_gap, &used, raw_a, raw_b, prot_text);
             out_parts[a] = prot_text.to_string();
             for part in &mut out_parts[(a + 1)..=b] {
                 part.clear();
@@ -607,6 +704,7 @@ fn restore_gap(
     for part in out_parts {
         result.push_str(&part);
     }
+    let had_unplaced = !unplaced.is_empty();
     for term in unplaced {
         let need_space = result.chars().next_back().is_some_and(is_word_char)
             && term.chars().next().is_some_and(is_word_char);
@@ -615,6 +713,37 @@ fn restore_gap(
         }
         result.push_str(term);
     }
+    if had_unplaced {
+        push_space_before_next_aligned_if_needed(result, next_aligned);
+    }
+}
+
+fn restore_by_lines_fallback(original: &str, llm_output: &str, spans: &[ProtectedSpan]) -> String {
+    let orig_lines: Vec<&str> = original.split('\n').collect();
+    let out_lines: Vec<&str> = llm_output.split('\n').collect();
+    if orig_lines.len() != out_lines.len() {
+        return llm_output.to_string();
+    }
+    let mut restored_lines = Vec::with_capacity(orig_lines.len());
+    let mut byte_offset = 0usize;
+    for (orig_line, out_line) in orig_lines.iter().zip(out_lines.iter()) {
+        let line_end = byte_offset + orig_line.len();
+        let line_spans: Vec<ProtectedSpan> = spans
+            .iter()
+            .filter(|sp| sp.start >= byte_offset && sp.end <= line_end)
+            .map(|sp| ProtectedSpan {
+                start: sp.start - byte_offset,
+                end: sp.end - byte_offset,
+            })
+            .collect();
+        if line_spans.is_empty() {
+            restored_lines.push((*out_line).to_string());
+        } else {
+            restored_lines.push(restore_protected_spans(orig_line, out_line, &line_spans));
+        }
+        byte_offset = line_end + 1;
+    }
+    restored_lines.join("\n")
 }
 
 pub fn restore_protected_spans(
@@ -642,8 +771,8 @@ pub fn restore_protected_spans(
     if m == 0 {
         return llm_output.to_string();
     }
-    if m.saturating_mul(n) > 250_000 {
-        return llm_output.to_string();
+    if m.saturating_mul(n) > 4_000_000 {
+        return restore_by_lines_fallback(original, llm_output, spans);
     }
 
     let cols = n + 1;
@@ -722,9 +851,11 @@ pub fn restore_protected_spans(
 
     let mut result = String::with_capacity(llm_output.len() + 16);
     for (oi_s, oi_e, oj_s, oj_e, aligned_out_idx) in gaps {
+        let next_aligned = aligned_out_idx.map(|oj| out[oj].text);
         restore_gap(
             &orig[oi_s..oi_e],
             &out[oj_s..oj_e],
+            next_aligned,
             &seen_protected,
             &mut moved_verbatim_out,
             &mut result,
@@ -948,5 +1079,60 @@ mod tests {
         let llm_out = "Bob met and Corpa Inc left";
         let restored = apply_protect(orig, llm_out, &entries);
         assert_eq!(restored.matches("Corpa Inc").count(), 2);
+    }
+
+    #[test]
+    fn restores_long_300_word_batches_without_bypassing() {
+        let entries = [entry("shadowfox", false, false)];
+        let filler: String = (0..300)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let orig = format!("Please tell shadowfox that {filler} is ready.");
+        let llm_out = format!("Please tell Shadowfox that {filler} are ready.");
+        let restored = apply_protect(&orig, &llm_out, &entries);
+        assert!(restored.contains("shadowfox"));
+        assert!(!restored.contains("Shadowfox"));
+    }
+
+    #[test]
+    fn restores_four_word_phrase_and_punctuation_edged_terms_without_duplication() {
+        let entries = [
+            entry("Red Bull Racing Team", false, false),
+            entry("@corpa", false, false),
+            entry("C++", false, false),
+        ];
+        assert_eq!(
+            apply_protect(
+                "I work at Red Bull Racing Team.",
+                "I work at Red bull racing team.",
+                &entries
+            ),
+            "I work at Red Bull Racing Team."
+        );
+        assert_eq!(
+            apply_protect("ping @corpa today", "Ping @Corp today.", &entries),
+            "Ping @corpa today."
+        );
+        assert_eq!(
+            apply_protect("learn C++ now", "Learn c++ now.", &entries),
+            "Learn C++ now."
+        );
+    }
+
+    #[test]
+    fn dropped_protected_term_keeps_space_before_next_word() {
+        let entries = [
+            entry("shadowfox", false, false),
+            entry("Corpa Inc", false, false),
+        ];
+        assert_eq!(
+            apply_protect("I saw shadowfox yesterday", "I saw yesterday", &entries),
+            "I saw shadowfox yesterday"
+        );
+        assert_eq!(
+            apply_protect("Corpa Inc met Bob", "met Bob", &entries),
+            "Corpa Inc met Bob"
+        );
     }
 }

@@ -500,6 +500,14 @@ fn run_self_test() -> Result<()> {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--version") {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        println!("LLM Grammarly {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     if std::env::args().any(|a| a == "--self-test") {
         if let Err(err) = run_self_test() {
             eprintln!("Self-test FAILED: {err:#}");

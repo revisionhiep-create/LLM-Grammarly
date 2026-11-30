@@ -31,7 +31,12 @@ pub fn discard_partial_download(part_path: &Path) {
 
 fn extract_strong_etag(headers: &HeaderMap) -> Option<String> {
     let val = headers.get(ETAG)?.to_str().ok()?.trim();
-    if val.is_empty() || val.starts_with("W/") || val.starts_with("w/") {
+    if val.len() < 2
+        || val.starts_with("W/")
+        || val.starts_with("w/")
+        || !val.starts_with('"')
+        || !val.ends_with('"')
+    {
         return None;
     }
     Some(val.to_string())
@@ -78,6 +83,9 @@ fn validators_match(saved_validator: Option<&str>, headers: &HeaderMap) -> bool 
     if saved.starts_with('"') {
         if let Some(current_etag) = extract_strong_etag(headers) {
             return saved == current_etag;
+        }
+        if headers.contains_key(ETAG) {
+            return false;
         }
     } else if let Some(current_lm) = headers
         .get(LAST_MODIFIED)
@@ -142,7 +150,7 @@ pub fn download_model(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<()> {
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create models folder {}", parent.display()))?;
     }
@@ -342,10 +350,18 @@ pub fn download_model(
         speed_bps: current_speed,
     });
 
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part_path, dest).with_context(|| {
+    let rename_res = match fs::rename(&part_path, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) if cfg!(windows) && dest.exists() => {
+            if fs::remove_file(dest).is_ok() {
+                fs::rename(&part_path, dest)
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(err) => Err(err),
+    };
+    rename_res.with_context(|| {
         format!(
             "Failed to finalize model file {} -> {}",
             part_path.display(),
@@ -415,5 +431,27 @@ mod tests {
         assert_eq!(parse_content_range(Some(&wrong_unit)), None);
 
         assert_eq!(parse_content_range(None), None);
+    }
+
+    #[test]
+    fn validators_match_rejects_unquoted_and_downgraded_weak_etags() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, HeaderValue::from_static("unquoted-etag"));
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            extract_resume_validator(&headers),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string())
+        );
+
+        let mut weak_headers = HeaderMap::new();
+        weak_headers.insert(ETAG, HeaderValue::from_static("W/\"weak-etag\""));
+        assert!(!validators_match(Some("\"strong-etag\""), &weak_headers));
+        assert!(validators_match(
+            Some("\"strong-etag\""),
+            &HeaderMap::from_iter([(ETAG, HeaderValue::from_static("\"strong-etag\""))])
+        ));
     }
 }

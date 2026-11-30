@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "keyboard-llm"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "anyhow",
  "directories",

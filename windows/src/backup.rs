@@ -199,25 +199,47 @@ pub fn create_backup(src: &Path, backup_dir: &Path) -> Result<PathBuf> {
 fn create_backup_with_stamp(src: &Path, backup_dir: &Path, stamp: &str) -> Result<PathBuf> {
     fs::create_dir_all(backup_dir)
         .with_context(|| format!("Failed to create backup directory {}", backup_dir.display()))?;
-    let src_len = fs::metadata(src)
+    let mut inp = File::open(src)
+        .with_context(|| format!("Failed to open source file {} for backup", src.display()))?;
+    let src_len = inp
+        .metadata()
         .with_context(|| format!("Failed to inspect source file {}", src.display()))?
         .len();
 
     let dest = next_backup_path(backup_dir, src, stamp);
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest)
-        .with_context(|| format!("Failed to create backup file {}", dest.display()))?;
-    let mut inp = File::open(src)
-        .with_context(|| format!("Failed to open source file {} for backup", src.display()))?;
-    let copied = std::io::copy(&mut inp, &mut out)
-        .with_context(|| format!("Failed to copy {} to backup {}", src.display(), dest.display()))?;
-    out.flush()?;
-    out.sync_all()?;
-    drop(out);
+    let write_res = (|| -> Result<u64> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .with_context(|| format!("Failed to create backup file {}", dest.display()))?;
+        let copy_res = (|| -> Result<u64> {
+            let copied = std::io::copy(&mut inp, &mut out).with_context(|| {
+                format!("Failed to copy {} to backup {}", src.display(), dest.display())
+            })?;
+            out.flush()?;
+            out.sync_all()?;
+            Ok(copied)
+        })();
+        drop(out);
+        copy_res
+    })();
 
-    let dest_len = fs::metadata(&dest)?.len();
+    let copied = match write_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&dest);
+            return Err(e);
+        }
+    };
+
+    let dest_len = match fs::metadata(&dest) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            let _ = fs::remove_file(&dest);
+            return Err(e.into());
+        }
+    };
     if copied != src_len || dest_len != src_len {
         let _ = fs::remove_file(&dest);
         bail!(

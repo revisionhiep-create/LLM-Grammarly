@@ -71,6 +71,7 @@ struct IgnoreWordsUiState {
 
 struct DocReviewUiState {
     doc: Option<LoadedDocument>,
+    doc_generation: u64,
     prompt_mode: PromptMode,
     active_run_prompt_mode: PromptMode,
     scope: ReviewScope,
@@ -96,7 +97,7 @@ struct DocReviewUiState {
     saving_as: Arc<AtomicBool>,
     picked_doc_slot: Arc<Mutex<Option<PathBuf>>>,
     picked_backup_slot: Arc<Mutex<Option<PathBuf>>>,
-    save_as_slot: Arc<Mutex<Option<PathBuf>>>,
+    save_as_slot: Arc<Mutex<Option<(u64, PathBuf)>>>,
 }
 
 impl DocReviewUiState {
@@ -105,6 +106,7 @@ impl DocReviewUiState {
         let backup_dir_input = resolved_backup.path.to_string_lossy().into_owned();
         Self {
             doc: None,
+            doc_generation: 0,
             prompt_mode: PromptMode::GrammarOnly,
             active_run_prompt_mode: PromptMode::GrammarOnly,
             scope: ReviewScope::OneBatch,
@@ -772,6 +774,11 @@ impl KeyboardLlmApp {
                 Some("Cancel the active document review before opening another file.".to_string());
             return;
         }
+        if self.doc_state.saving_as.load(Ordering::Relaxed) {
+            self.doc_state.error =
+                Some("Finish or cancel the Save As dialog before opening another file.".to_string());
+            return;
+        }
         self.doc_state.pending_start_after_load = None;
         self.doc_state.pending_load_seen_busy = false;
         self.doc_state.error = None;
@@ -794,6 +801,7 @@ impl KeyboardLlmApp {
                     ));
                 }
                 self.doc_state.doc = Some(doc);
+                self.doc_state.doc_generation = self.doc_state.doc_generation.wrapping_add(1);
                 self.doc_state.current_batch = 0;
             }
             Err(err) => {
@@ -904,6 +912,7 @@ impl KeyboardLlmApp {
             Ok(handle) => {
                 self.doc_state.running = true;
                 self.doc_state.active_run_prompt_mode = effective_mode;
+                self.state.lock().unwrap().doc_review_cancel = Some(Arc::clone(&cancel));
                 self.doc_state.cancel = Some(cancel);
                 self.doc_state.worker_rx = Some(rx);
                 self.doc_state.worker_join = Some(handle);
@@ -1016,6 +1025,7 @@ impl KeyboardLlmApp {
                     let max_b = reloaded.batches.len().saturating_sub(1);
                     self.doc_state.current_batch = self.doc_state.current_batch.min(max_b);
                     self.doc_state.doc = Some(reloaded);
+                    self.doc_state.doc_generation = self.doc_state.doc_generation.wrapping_add(1);
                 }
                 self.doc_state.error = None;
                 self.doc_state.notice = Some(format!("Saved cleanly · Backup: {backup_name}"));
@@ -1026,7 +1036,17 @@ impl KeyboardLlmApp {
         }
     }
 
-    fn perform_save_as(&mut self, dest: PathBuf) {
+    fn perform_save_as(&mut self, expected_gen: u64, dest: PathBuf) {
+        if self.doc_state.running {
+            self.doc_state.error =
+                Some("Cancel the active document review before saving a copy.".to_string());
+            return;
+        }
+        if expected_gen != self.doc_state.doc_generation {
+            self.doc_state.notice =
+                Some("Document changed while Save As was open — copy not saved.".to_string());
+            return;
+        }
         let Some(doc) = self.doc_state.doc.as_ref() else {
             return;
         };
@@ -1036,6 +1056,7 @@ impl KeyboardLlmApp {
                     let max_b = reloaded.batches.len().saturating_sub(1);
                     self.doc_state.current_batch = self.doc_state.current_batch.min(max_b);
                     self.doc_state.doc = Some(reloaded);
+                    self.doc_state.doc_generation = self.doc_state.doc_generation.wrapping_add(1);
                 }
                 self.doc_state.error = None;
                 self.doc_state.notice = Some(format!("Saved copy to {}", dest.display()));
@@ -1063,11 +1084,14 @@ impl KeyboardLlmApp {
         }
 
         let save_as_dest = self.doc_state.save_as_slot.lock().unwrap().take();
-        if let Some(dest) = save_as_dest {
-            self.perform_save_as(dest);
+        if let Some((expected_gen, dest)) = save_as_dest {
+            self.perform_save_as(expected_gen, dest);
         }
 
-        if self.active_tab == ActiveTab::ReviewDocs {
+        if self.active_tab == ActiveTab::ReviewDocs
+            && !self.doc_state.saving_as.load(Ordering::Relaxed)
+            && !self.doc_state.picking_doc.load(Ordering::Relaxed)
+        {
             let dropped = ctx.input(|i| i.raw.dropped_files.clone());
             if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
                 self.load_review_doc(path);
@@ -1075,9 +1099,17 @@ impl KeyboardLlmApp {
         }
 
         let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = self.doc_state.worker_rx.as_ref() {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
 
@@ -1144,6 +1176,10 @@ impl KeyboardLlmApp {
                                 }
                                 Err(err_msg) => {
                                     item.error = Some(err_msg);
+                                    item.suggested = None;
+                                    item.diff_ops.clear();
+                                    item.length_delta_pct = None;
+                                    item.decision = ReviewDecision::Pending;
                                 }
                             }
                         }
@@ -1152,6 +1188,7 @@ impl KeyboardLlmApp {
                 DocWorkerEvent::Finished { cancelled } => {
                     self.doc_state.running = false;
                     self.doc_state.cancel = None;
+                    self.state.lock().unwrap().doc_review_cancel = None;
                     self.doc_state.worker_rx = None;
                     if let Some(join) = self.doc_state.worker_join.take() {
                         let _ = join.join();
@@ -1178,6 +1215,22 @@ impl KeyboardLlmApp {
                     });
                 }
             }
+        }
+
+        if disconnected && self.doc_state.running {
+            self.doc_state.running = false;
+            self.doc_state.cancel = None;
+            self.state.lock().unwrap().doc_review_cancel = None;
+            self.doc_state.worker_rx = None;
+            if let Some(join) = self.doc_state.worker_join.take() {
+                let _ = join.join();
+            }
+            self.doc_review_busy.store(false, Ordering::Relaxed);
+            if let Some(sh) = self.shell.as_ref() {
+                sh.set_progress(TaskbarProgress::None);
+            }
+            self.doc_state.error =
+                Some("Document review stopped unexpectedly before finishing.".to_string());
         }
 
         if let Some(pending_scope) = self.doc_state.pending_start_after_load {
@@ -1244,9 +1297,10 @@ impl KeyboardLlmApp {
                         ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let picking = self.doc_state.picking_doc.load(Ordering::Relaxed);
+                            let saving_as = self.doc_state.saving_as.load(Ordering::Relaxed);
                             if ui
                                 .add_enabled(
-                                    !running && !picking,
+                                    !running && !picking && !saving_as,
                                     egui::Button::new(text_semibold(
                                         "Browse File...",
                                         12.5,
@@ -1521,7 +1575,12 @@ impl KeyboardLlmApp {
                             );
                         });
                     } else {
-                        let can_start = self.doc_state.doc.is_some() && !model_busy;
+                        let picking = self.doc_state.picking_doc.load(Ordering::Relaxed);
+                        let saving_as = self.doc_state.saving_as.load(Ordering::Relaxed);
+                        let can_start = self.doc_state.doc.is_some()
+                            && !model_busy
+                            && !picking
+                            && !saving_as;
                         let run_label = match self.doc_state.scope {
                             ReviewScope::OneBatch => "Review Current Batch",
                             ReviewScope::WholeFile => "Fix Whole File",
@@ -1736,7 +1795,11 @@ impl KeyboardLlmApp {
                                                 theme.text_primary,
                                             ));
                                             let (status_lbl, status_col, status_bg) =
-                                                if item.suggested.is_some() && !item.has_change() {
+                                                if item.error.is_some() {
+                                                    ("Error", theme.error_text, theme.error_bg)
+                                                } else if item.suggested.is_some()
+                                                    && !item.has_change()
+                                                {
                                                     ("No changes", theme.text_muted, theme.bg_card)
                                                 } else {
                                                     match item.decision {
@@ -1952,6 +2015,7 @@ impl KeyboardLlmApp {
                                         ctx: ctx.clone(),
                                     };
                                     let slot = Arc::clone(&self.doc_state.save_as_slot);
+                                    let doc_gen = self.doc_state.doc_generation;
                                     let init_dir = d.path.parent().map(PathBuf::from);
                                     let stem = d
                                         .path
@@ -1969,7 +2033,7 @@ impl KeyboardLlmApp {
                                                 &default_name,
                                                 &ext,
                                             ) {
-                                                *slot.lock().unwrap() = Some(dest);
+                                                *slot.lock().unwrap() = Some((doc_gen, dest));
                                             }
                                         });
                                 }
@@ -3662,7 +3726,7 @@ impl eframe::App for KeyboardLlmApp {
 
         if ctx.input(|i| i.viewport().close_requested()) {
             let force_quit = self.state.lock().unwrap().force_quit;
-            if !force_quit && self.config.minimize_to_tray_on_close {
+            if !force_quit && self.config.minimize_to_tray_on_close && self.shell.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if let Some(shell) = self.shell.as_ref() {
                     shell.hide_window();
@@ -4284,16 +4348,17 @@ impl eframe::App for KeyboardLlmApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(text_semibold(
-                                                    "Hide to Tray",
-                                                    12.0,
-                                                    theme.text_muted,
-                                                ))
-                                                .frame(false),
-                                            )
-                                            .clicked()
+                                        if self.shell.is_some()
+                                            && ui
+                                                .add(
+                                                    egui::Button::new(text_semibold(
+                                                        "Hide to Tray",
+                                                        12.0,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .frame(false),
+                                                )
+                                                .clicked()
                                         {
                                             if let Some(shell) = self.shell.as_ref() {
                                                 shell.hide_window();

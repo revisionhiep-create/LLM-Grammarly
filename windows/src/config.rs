@@ -420,7 +420,7 @@ pub fn load_config() -> AppConfig {
 }
 
 pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
     }
