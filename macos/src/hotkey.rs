@@ -64,7 +64,13 @@ pub fn request_accessibility_permission() {
 #[derive(Debug, Clone)]
 pub enum HotkeyEvent {
     FixingStarted,
-    FixSucceeded { elapsed_ms: u128, changed: bool },
+    FixSucceeded {
+        elapsed_ms: u128,
+        changed: bool,
+        original: Option<String>,
+        fixed: Option<String>,
+        source_window: isize,
+    },
     FixCopiedToClipboard { elapsed_ms: u128 },
     FixSkipped { elapsed_ms: u128, reason: &'static str },
     FixProtectedImages,
@@ -835,6 +841,9 @@ fn run_fix_pipeline(
                 notify(HotkeyEvent::FixSucceeded {
                     elapsed_ms,
                     changed: false,
+                    original: None,
+                    fixed: None,
+                    source_window: 0,
                 });
                 return;
             }
@@ -871,6 +880,9 @@ fn run_fix_pipeline(
             notify(HotkeyEvent::FixSucceeded {
                 elapsed_ms,
                 changed: true,
+                original: Some(captured),
+                fixed: Some(fixed),
+                source_window: pid_before as isize,
             });
 
             if let Some(prev) = &prev_clipboard {

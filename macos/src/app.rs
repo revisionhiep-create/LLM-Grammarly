@@ -300,6 +300,8 @@ pub struct KeyboardLlmApp {
     shared_highlighted_only: Arc<AtomicBool>,
     shared_fix_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
+    shared_show_diff_popup: Arc<AtomicBool>,
+    shared_dark_mode: Arc<AtomicBool>,
     shared_recording: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     llm: Arc<LlmHandle>,
@@ -350,6 +352,8 @@ impl KeyboardLlmApp {
             supports_wrong_word_fix(normalize_model_url(&config.model_url).ok().as_deref());
         let shared_model_supports_wrong_words = Arc::new(AtomicBool::new(initial_supports_wrong));
         let shared_show_notifications = Arc::new(AtomicBool::new(config.show_notifications));
+        let shared_show_diff_popup = Arc::new(AtomicBool::new(config.show_diff_popup));
+        let shared_dark_mode = Arc::new(AtomicBool::new(config.dark_mode));
         let shared_recording = Arc::new(AtomicBool::new(false));
         let doc_review_busy = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(SharedState::default()));
@@ -444,6 +448,8 @@ impl KeyboardLlmApp {
         let hl_ctrl = Arc::clone(&shared_highlighted_only);
         let model_wrong_ctrl = Arc::clone(&shared_model_supports_wrong_words);
         let notif_ctrl = Arc::clone(&shared_show_notifications);
+        let diff_popup_ctrl = Arc::clone(&shared_show_diff_popup);
+        let dark_mode_ctrl = Arc::clone(&shared_dark_mode);
         let doc_busy_ctrl = Arc::clone(&doc_review_busy);
         let llm_ctrl = Arc::clone(&llm);
         let init_power_hk = config.toggle_power_hotkey;
@@ -468,6 +474,8 @@ impl KeyboardLlmApp {
                     hl_ctrl,
                     model_wrong_ctrl,
                     notif_ctrl,
+                    diff_popup_ctrl,
+                    dark_mode_ctrl,
                     doc_busy_ctrl,
                     llm_ctrl,
                     hotkey,
@@ -488,6 +496,8 @@ impl KeyboardLlmApp {
             shared_highlighted_only,
             shared_fix_wrong_words,
             shared_show_notifications,
+            shared_show_diff_popup,
+            shared_dark_mode,
             shared_recording,
             doc_review_busy,
             llm,
@@ -1362,7 +1372,7 @@ impl KeyboardLlmApp {
                             self.doc_state.prompt_mode = PromptMode::GrammarOnly;
                         }
                         let wrong_word_hover = if model_supports_wrong_words {
-                            "Fix spelling, grammar, and obvious wrong muscle-memory words without rephrasing"
+                            "Fix spelling, grammar, obvious wrong muscle-memory words, and accidentally skipped missing words without rephrasing"
                         } else {
                             "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
                         };
@@ -2823,6 +2833,8 @@ impl eframe::App for KeyboardLlmApp {
         if self.config.dark_mode != self.applied_dark_mode {
             apply_theme_visuals(ctx, self.config.dark_mode);
             set_window_dark_titlebar(self.hwnd_raw, self.config.dark_mode);
+            self.shared_dark_mode
+                .store(self.config.dark_mode, Ordering::Relaxed);
             self.applied_dark_mode = self.config.dark_mode;
         }
         let theme = ThemeColors::for_mode(self.config.dark_mode);
@@ -2885,6 +2897,8 @@ impl eframe::App for KeyboardLlmApp {
                             self.config.dark_mode = !self.config.dark_mode;
                             apply_theme_visuals(ctx, self.config.dark_mode);
                             set_window_dark_titlebar(self.hwnd_raw, self.config.dark_mode);
+                            self.shared_dark_mode
+                                .store(self.config.dark_mode, Ordering::Relaxed);
                             self.applied_dark_mode = self.config.dark_mode;
                             self.save_current_config();
                         }
@@ -3168,7 +3182,7 @@ impl eframe::App for KeyboardLlmApp {
 
                     // Wrong-word context fix switch row (GPU / CPU Strong / custom models)
                     let wrong_word_hover = if model_supports_wrong_words {
-                        "Replaces muscle-memory wrong words and homophones using sentence context (GPU, CPU Strong, or custom models)"
+                        "Uses sentence context to fix muscle-memory wrong words, homophones, and accidentally skipped missing words without rephrasing"
                     } else {
                         "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
                     };
@@ -3710,6 +3724,23 @@ impl eframe::App for KeyboardLlmApp {
                         {
                             self.shared_show_notifications
                                 .store(self.config.show_notifications, Ordering::Relaxed);
+                            self.save_current_config();
+                        }
+
+                        ui.add_space(10.0);
+
+                        if ui
+                            .checkbox(
+                                &mut self.config.show_diff_popup,
+                                text_regular("Diff popup", 12.0, theme.text_muted),
+                            )
+                            .on_hover_text(
+                                "Show a brief floating word-diff popup after Live Fix (auto-dismisses when you type, press Esc, or click away)",
+                            )
+                            .changed()
+                        {
+                            self.shared_show_diff_popup
+                                .store(self.config.show_diff_popup, Ordering::Relaxed);
                             self.save_current_config();
                         }
 

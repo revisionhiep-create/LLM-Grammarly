@@ -218,6 +218,10 @@ pub fn normalize_ignore_words(entries: Vec<IgnoreWordEntry>) -> Vec<IgnoreWordEn
     out
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -231,6 +235,8 @@ pub struct AppConfig {
     pub toggle_highlight_hotkey: Option<HotkeyBinding>,
     pub minimize_to_tray_on_close: bool,
     pub show_notifications: bool,
+    #[serde(default = "default_true")]
+    pub show_diff_popup: bool,
     pub dark_mode: bool,
     pub window: Option<WindowState>,
     pub backup_dir: Option<String>,
@@ -251,6 +257,7 @@ impl Default for AppConfig {
             toggle_highlight_hotkey: None,
             minimize_to_tray_on_close: false,
             show_notifications: true,
+            show_diff_popup: true,
             dark_mode: true,
             window: None,
             backup_dir: None,
@@ -886,5 +893,22 @@ mod tests {
         assert!(model_path_supports_rewrite_clarity(Path::new(
             "/Models/custom.gguf"
         )));
+    }
+
+    #[test]
+    fn diff_popup_defaults_true_and_roundtrips() {
+        let def = AppConfig::default();
+        assert!(def.show_diff_popup);
+
+        let legacy_json =
+            r#"{"model_url":"https://huggingface.co/a/b/resolve/main/m.gguf"}"#;
+        let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(decoded_legacy.show_diff_popup);
+
+        let mut cfg = AppConfig::default();
+        cfg.show_diff_popup = false;
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(!decoded.show_diff_popup);
     }
 }

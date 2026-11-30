@@ -9,6 +9,7 @@ use crate::config::{
     local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
     HotkeyBinding,
 };
+use crate::diff_popup::DiffPopupHandle;
 use crate::downloader::{download_model, DownloadProgress};
 use crate::hotkey::{HotkeyController, HotkeyEvent};
 use crate::llm::{LlmHandle, LoadInfo};
@@ -141,12 +142,15 @@ pub fn controller_loop(
     shared_highlighted_only: Arc<AtomicBool>,
     shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
+    shared_show_diff_popup: Arc<AtomicBool>,
+    shared_dark_mode: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     mut llm: Arc<LlmHandle>,
     mut hotkey: HotkeyController,
     shell: Option<ShellBridge>,
     ctx: egui::Context,
 ) {
+    let mut diff_popup = DiffPopupHandle::new();
     let mut registered_hotkey = *shared_hotkey.lock().unwrap();
     let mut registered_power_hotkey = initial_power_hotkey;
     if let Some(hk) = initial_power_hotkey {
@@ -365,6 +369,7 @@ pub fn controller_loop(
                 }
                 sync_shell(false, true, Some(TaskbarProgress::Indeterminate));
 
+                diff_popup.dismiss();
                 hotkey.disable();
                 llm.unload();
 
@@ -689,6 +694,7 @@ pub fn controller_loop(
             }
             CtrlCmd::Hotkey(evt) => match evt {
                 HotkeyEvent::FixingStarted => {
+                    diff_popup.dismiss();
                     let updated = {
                         let mut s = state.lock().unwrap();
                         if let AppPhase::On { backend_desc } = &s.phase {
@@ -708,6 +714,9 @@ pub fn controller_loop(
                 HotkeyEvent::FixSucceeded {
                     elapsed_ms,
                     changed,
+                    original,
+                    fixed,
+                    source_window,
                 } => {
                     let updated = {
                         let mut s = state.lock().unwrap();
@@ -734,6 +743,16 @@ pub fn controller_loop(
                     };
                     if updated {
                         sync_shell(true, false, Some(TaskbarProgress::None));
+                    }
+                    if changed && shared_show_diff_popup.load(Ordering::Relaxed) {
+                        if let (Some(orig), Some(fix)) = (original, fixed) {
+                            diff_popup.show(
+                                orig,
+                                fix,
+                                shared_dark_mode.load(Ordering::Relaxed),
+                                source_window,
+                            );
+                        }
                     }
                 }
                 HotkeyEvent::FixCopiedToClipboard { elapsed_ms } => {
@@ -922,6 +941,7 @@ pub fn controller_loop(
                         c.store(true, Ordering::Relaxed);
                     }
                 }
+                diff_popup.dismiss();
                 hotkey.disable();
                 llm.unload();
                 if let Some(sh) = shell.as_ref() {
@@ -938,6 +958,7 @@ pub fn controller_loop(
                         c.store(true, Ordering::Relaxed);
                     }
                 }
+                diff_popup.dismiss();
                 hotkey.disable();
                 llm.unload();
                 break;
@@ -945,6 +966,7 @@ pub fn controller_loop(
         }
     }
 
+    diff_popup.shutdown();
     hotkey.shutdown();
     if let Some(llm_mut) = Arc::get_mut(&mut llm) {
         llm_mut.shutdown();

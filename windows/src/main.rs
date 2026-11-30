@@ -4,6 +4,7 @@ mod app;
 mod backup;
 mod config;
 mod controller;
+mod diff_popup;
 mod doc_review;
 mod docx;
 mod downloader;
@@ -257,6 +258,11 @@ fn run_self_test() -> Result<()> {
                 "i left my credit car at the cafe right before boarding my six-hour light to Seattle",
             ),
             (
+                "Wrong-word missing words",
+                llm::PromptMode::GrammarAndWrongWords,
+                "can you me the updated link before the meeting? i forgot lock the office door yesterday",
+            ),
+            (
                 "Wrong-word anti-overcorrection",
                 llm::PromptMode::GrammarAndWrongWords,
                 "The manager sat quietly near the desert border eating dessert while reading about public statues.",
@@ -389,6 +395,14 @@ fn run_self_test() -> Result<()> {
                     || lower.contains("six-hour light")
                 {
                     bail!("Wrong-word context slip check failed: {output:?}");
+                }
+            }
+            "Wrong-word missing words" => {
+                if lower.contains("can you me")
+                    || !lower.contains("me the updated link")
+                    || !lower.contains("forgot to lock")
+                {
+                    bail!("Wrong-word missing words check failed: {output:?}");
                 }
             }
             "Wrong-word anti-overcorrection" => {
