@@ -270,7 +270,7 @@ impl DiffPopupHandle {
     }
 
     pub fn show(
-        &self,
+        &mut self,
         original: String,
         fixed: String,
         dark_mode: bool,

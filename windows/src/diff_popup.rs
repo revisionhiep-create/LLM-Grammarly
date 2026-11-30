@@ -1,12 +1,14 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::null_mut;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, PCSTR, PCWSTR};
+use windows::core::{w, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     FreeLibrary, GetLastError, BOOL, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT,
     POINT, RECT, WPARAM,
@@ -15,19 +17,19 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
     GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromRect, MonitorFromWindow,
-    PtInRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
+    PtInRect, RoundRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow, CLIP_DEFAULT_PRECIS,
     CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern2, UIA_TextPattern2Id,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern2,
+    UIA_TextPattern2Id,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -39,17 +41,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, GUITHREADINFO,
-    GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
+    GA_ROOTOWNER, GUITHREADINFO, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::DiffPopupDismiss;
@@ -62,6 +64,15 @@ const TIMER_ID: usize = 1;
 const ESC_HOTKEY_ID: i32 = 9001;
 const WM_APP_SHOW: u32 = WM_APP + 60;
 const WM_APP_DISMISS: u32 = WM_APP + 61;
+const WM_APP_SHUTDOWN: u32 = WM_APP + 62;
+
+const UIA_CARET_TIMEOUT: Duration = Duration::from_millis(120);
+const UIA_CONNECT_TIMEOUT_MS: u32 = 120;
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = 200;
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffSegmentKind {
@@ -281,6 +292,7 @@ pub fn build_compact_diff_runs(original: &str, fixed: &str) -> CompactDiff {
     }
 }
 
+#[derive(Clone)]
 struct ShowRequest {
     original: String,
     diff: CompactDiff,
@@ -289,108 +301,320 @@ struct ShowRequest {
     source_hwnd: isize,
 }
 
+struct UiaRequest {
+    src_rect: Option<RECT>,
+    reply: mpsc::SyncSender<Option<RECT>>,
+}
+
+struct UiaSlot {
+    busy: bool,
+    shutdown: bool,
+    pending: Option<UiaRequest>,
+}
+
+struct UiaSlotExitGuard {
+    pair: Arc<(Mutex<UiaSlot>, Condvar)>,
+}
+
+impl Drop for UiaSlotExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.pair;
+        let mut slot = lock_unpoisoned(lock);
+        slot.shutdown = true;
+        slot.busy = false;
+        slot.pending = None;
+        cvar.notify_all();
+    }
+}
+
+struct UiaCaretWorker {
+    pair: Arc<(Mutex<UiaSlot>, Condvar)>,
+}
+
+impl UiaCaretWorker {
+    fn new() -> Self {
+        let pair = Arc::new((
+            Mutex::new(UiaSlot {
+                busy: false,
+                shutdown: false,
+                pending: None,
+            }),
+            Condvar::new(),
+        ));
+        let pair_bg = Arc::clone(&pair);
+        let spawned = thread::Builder::new()
+            .name("diff-popup-uia".to_string())
+            .spawn(move || {
+                let _exit_guard = UiaSlotExitGuard {
+                    pair: Arc::clone(&pair_bg),
+                };
+                unsafe {
+                    let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                    let _com_guard = com_ok.then_some(ComGuard);
+                    let Some(uia) = create_uia_client() else {
+                        return;
+                    };
+                    Self::worker_loop(&pair_bg, |src_rect| {
+                        find_caret_via_uia_with(&uia, src_rect.as_ref())
+                    });
+                }
+            });
+        if spawned.is_err() {
+            lock_unpoisoned(&pair.0).shutdown = true;
+        }
+        Self { pair }
+    }
+
+    #[cfg(test)]
+    fn with_runner<F>(mut runner: F) -> Self
+    where
+        F: FnMut(Option<RECT>) -> Option<RECT> + Send + 'static,
+    {
+        let pair = Arc::new((
+            Mutex::new(UiaSlot {
+                busy: false,
+                shutdown: false,
+                pending: None,
+            }),
+            Condvar::new(),
+        ));
+        let pair_bg = Arc::clone(&pair);
+        let spawned = thread::Builder::new()
+            .name("diff-popup-uia-test".to_string())
+            .spawn(move || {
+                let _exit_guard = UiaSlotExitGuard {
+                    pair: Arc::clone(&pair_bg),
+                };
+                Self::worker_loop(&pair_bg, &mut runner);
+            });
+        if spawned.is_err() {
+            lock_unpoisoned(&pair.0).shutdown = true;
+        }
+        Self { pair }
+    }
+
+    fn worker_loop<F>(pair: &Arc<(Mutex<UiaSlot>, Condvar)>, mut runner: F)
+    where
+        F: FnMut(Option<RECT>) -> Option<RECT>,
+    {
+        let (lock, cvar) = &**pair;
+        loop {
+            let req = {
+                let mut slot = lock_unpoisoned(lock);
+                while !slot.shutdown && slot.pending.is_none() {
+                    slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+                }
+                if slot.shutdown {
+                    return;
+                }
+                let req = slot.pending.take();
+                if req.is_some() {
+                    slot.busy = true;
+                }
+                req
+            };
+            let Some(req) = req else {
+                continue;
+            };
+            let res = catch_unwind(AssertUnwindSafe(|| runner(req.src_rect)))
+                .ok()
+                .flatten();
+            let _ = req.reply.try_send(res);
+            let mut slot = lock_unpoisoned(lock);
+            slot.busy = false;
+        }
+    }
+
+    fn query_caret(&self, src_rect: Option<RECT>, timeout: Duration) -> Option<RECT> {
+        let (lock, cvar) = &*self.pair;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let mut slot = lock_unpoisoned(lock);
+            if slot.busy || slot.shutdown || slot.pending.is_some() {
+                return None;
+            }
+            slot.pending = Some(UiaRequest {
+                src_rect,
+                reply: reply_tx,
+            });
+            cvar.notify_one();
+        }
+        reply_rx.recv_timeout(timeout).ok().flatten()
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.pair;
+        let mut slot = lock_unpoisoned(lock);
+        slot.shutdown = true;
+        slot.pending = None;
+        cvar.notify_all();
+    }
+}
+
+fn spawn_popup_thread(
+    pending_show: &Arc<Mutex<Option<ShowRequest>>>,
+    on_expand: &Arc<dyn Fn() + Send + Sync>,
+    uia_worker: &Arc<UiaCaretWorker>,
+) -> (isize, Option<JoinHandle<()>>) {
+    let pending_thread = Arc::clone(pending_show);
+    let expand_thread = Arc::clone(on_expand);
+    let uia_thread = Arc::clone(uia_worker);
+    let (ready_tx, ready_rx) = mpsc::channel();
+
+    let join = thread::Builder::new()
+        .name("diff-popup".to_string())
+        .spawn(move || {
+            popup_thread_main(pending_thread, expand_thread, uia_thread, ready_tx);
+        })
+        .ok();
+
+    let hwnd_raw = if join.is_some() {
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
+    } else {
+        0
+    };
+    (hwnd_raw, join)
+}
+
 pub struct DiffPopupHandle {
     hwnd_raw: isize,
     pending_show: Arc<Mutex<Option<ShowRequest>>>,
+    on_expand: Arc<dyn Fn() + Send + Sync>,
+    uia_worker: Arc<UiaCaretWorker>,
     join: Option<JoinHandle<()>>,
 }
 
 impl DiffPopupHandle {
     pub fn new(on_expand: Arc<dyn Fn() + Send + Sync>) -> Self {
         let pending_show = Arc::new(Mutex::new(None));
-        let pending_thread = Arc::clone(&pending_show);
-        let (ready_tx, ready_rx) = mpsc::channel();
-
-        let join = thread::Builder::new()
-            .name("diff-popup".to_string())
-            .spawn(move || {
-                popup_thread_main(pending_thread, on_expand, ready_tx);
-            })
-            .ok();
-
-        let hwnd_raw = if join.is_some() {
-            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
-        } else {
-            0
-        };
+        let uia_worker = Arc::new(UiaCaretWorker::new());
+        let (hwnd_raw, join) = spawn_popup_thread(&pending_show, &on_expand, &uia_worker);
 
         Self {
             hwnd_raw,
             pending_show,
+            on_expand,
+            uia_worker,
             join,
         }
     }
 
+    fn is_window_alive(&self) -> bool {
+        if self.hwnd_raw == 0 {
+            return false;
+        }
+        let thread_running = self.join.as_ref().is_some_and(|j| !j.is_finished());
+        thread_running && unsafe { IsWindow(HWND(self.hwnd_raw as *mut c_void)).as_bool() }
+    }
+
+    fn ensure_alive(&mut self) -> bool {
+        if self.is_window_alive() {
+            return true;
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let hwnd = HWND(self.hwnd_raw as *mut c_void);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = PostMessageW(hwnd, WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
+                }
+            }
+            self.hwnd_raw = 0;
+        }
+        if let Some(join) = self.join.take() {
+            if join.is_finished() {
+                let _ = join.join();
+            }
+        }
+        let (hwnd_raw, join) =
+            spawn_popup_thread(&self.pending_show, &self.on_expand, &self.uia_worker);
+        self.hwnd_raw = hwnd_raw;
+        self.join = join;
+        self.is_window_alive()
+    }
+
     pub fn show(
-        &self,
+        &mut self,
         original: String,
         fixed: String,
         dark_mode: bool,
         source_window: isize,
         dismiss_mode: DiffPopupDismiss,
     ) {
-        if self.hwnd_raw == 0 {
-            return;
-        }
         let diff = build_compact_diff_runs(&original, &fixed);
         if diff.change_count == 0 || diff.pages.is_empty() {
             return;
         }
-        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
-        if let Ok(mut guard) = self.pending_show.lock() {
-            *guard = Some(ShowRequest {
-                original,
-                diff,
-                auto_dismiss_ms,
-                dark_mode,
-                source_hwnd: source_window,
-            });
+        if !self.ensure_alive() {
+            return;
         }
-        unsafe {
-            let _ = PostMessageW(
+        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
+        let req = ShowRequest {
+            original,
+            diff,
+            auto_dismiss_ms,
+            dark_mode,
+            source_hwnd: source_window,
+        };
+        *lock_unpoisoned(&self.pending_show) = Some(ShowRequest {
+            original: req.original.clone(),
+            diff: req.diff.clone(),
+            auto_dismiss_ms: req.auto_dismiss_ms,
+            dark_mode: req.dark_mode,
+            source_hwnd: req.source_hwnd,
+        });
+        let posted = unsafe {
+            PostMessageW(
                 HWND(self.hwnd_raw as *mut c_void),
                 WM_APP_SHOW,
                 WPARAM(0),
                 LPARAM(0),
-            );
+            )
+            .is_ok()
+        };
+        if !posted {
+            self.hwnd_raw = 0;
+            if self.ensure_alive() {
+                *lock_unpoisoned(&self.pending_show) = Some(req);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(self.hwnd_raw as *mut c_void),
+                        WM_APP_SHOW,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         }
     }
 
     pub fn dismiss(&self) {
+        *lock_unpoisoned(&self.pending_show) = None;
         if self.hwnd_raw == 0 {
             return;
         }
-        if let Ok(mut guard) = self.pending_show.lock() {
-            *guard = None;
-        }
+        let hwnd = HWND(self.hwnd_raw as *mut c_void);
         unsafe {
-            let _ = PostMessageW(
-                HWND(self.hwnd_raw as *mut c_void),
-                WM_APP_DISMISS,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            if IsWindow(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, WM_APP_DISMISS, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
     pub fn shutdown(&mut self) {
+        *lock_unpoisoned(&self.pending_show) = None;
         if self.hwnd_raw != 0 {
-            if let Ok(mut guard) = self.pending_show.lock() {
-                *guard = None;
-            }
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(
-                    HWND(self.hwnd_raw as *mut c_void),
-                    WM_CLOSE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                if IsWindow(hwnd).as_bool() {
+                    let _ = PostMessageW(hwnd, WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
+                }
             }
             self.hwnd_raw = 0;
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        self.uia_worker.shutdown();
     }
 }
 
@@ -470,6 +694,7 @@ impl PopupPalette {
 struct PopupState {
     pending_show: Arc<Mutex<Option<ShowRequest>>>,
     on_expand: Arc<dyn Fn() + Send + Sync>,
+    uia_worker: Arc<UiaCaretWorker>,
     visible: bool,
     dark_mode: bool,
     original_text: String,
@@ -500,11 +725,13 @@ impl PopupState {
     fn new(
         pending_show: Arc<Mutex<Option<ShowRequest>>>,
         on_expand: Arc<dyn Fn() + Send + Sync>,
+        uia_worker: Arc<UiaCaretWorker>,
     ) -> Self {
         let now = Instant::now();
         Self {
             pending_show,
             on_expand,
+            uia_worker,
             visible: false,
             dark_mode: true,
             original_text: String::new(),
@@ -919,13 +1146,17 @@ unsafe fn monitor_work_area_for(source_hwnd: HWND, probe_rect: Option<RECT>) -> 
 }
 
 fn rect_looks_plausible(rc: &RECT, bounds: Option<&RECT>) -> bool {
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
+    let w = rc.right.saturating_sub(rc.left);
+    let h = rc.bottom.saturating_sub(rc.top);
     if h <= 0 || h > 280 || w < 0 || w > 1200 {
         return false;
     }
     if let Some(b) = bounds {
-        if rc.left < b.left - 80 || rc.right > b.right + 80 || rc.top < b.top - 80 || rc.bottom > b.bottom + 80 {
+        if rc.left < b.left.saturating_sub(80)
+            || rc.right > b.right.saturating_add(80)
+            || rc.top < b.top.saturating_sub(80)
+            || rc.bottom > b.bottom.saturating_add(80)
+        {
             return false;
         }
     }
@@ -972,8 +1203,20 @@ unsafe fn find_caret_via_gui(source_hwnd: HWND, src_rect: Option<&RECT>) -> Opti
     rect_looks_plausible(&screen_rc, src_rect).then_some(screen_rc)
 }
 
-unsafe fn find_caret_via_uia(src_rect: Option<&RECT>) -> Option<RECT> {
-    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+unsafe fn create_uia_client() -> Option<IUIAutomation> {
+    if let Ok(uia2) =
+        CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+    {
+        let _ = uia2.SetConnectionTimeout(UIA_CONNECT_TIMEOUT_MS);
+        let _ = uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS);
+        if let Ok(uia) = uia2.cast::<IUIAutomation>() {
+            return Some(uia);
+        }
+    }
+    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+}
+
+unsafe fn find_caret_via_uia_with(uia: &IUIAutomation, src_rect: Option<&RECT>) -> Option<RECT> {
     let focused = uia.GetFocusedElement().ok()?;
     let text_pat: IUIAutomationTextPattern2 = focused.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
     let mut is_active = BOOL::from(false);
@@ -985,7 +1228,7 @@ unsafe fn find_caret_via_uia(src_rect: Option<&RECT>) -> Option<RECT> {
     let mut result = None;
     let mut data_ptr: *mut c_void = null_mut();
     if SafeArrayAccessData(sa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
-        let valid_shape = (*sa).cDims >= 1 && (*sa).cbElements == size_of::<f64>() as u32;
+        let valid_shape = (*sa).cDims == 1 && (*sa).cbElements == size_of::<f64>() as u32;
         if valid_shape {
             let len = (*sa).rgsabound[0].cElements as usize;
             if len >= 4 {
@@ -998,6 +1241,10 @@ unsafe fn find_caret_via_uia(src_rect: Option<&RECT>) -> Option<RECT> {
                     && t.is_finite()
                     && w.is_finite()
                     && h.is_finite()
+                    && l.abs() < 100_000.0
+                    && t.abs() < 100_000.0
+                    && w >= 0.0
+                    && w <= 1200.0
                     && h > 0.0
                     && h < 280.0
                 {
@@ -1019,12 +1266,14 @@ unsafe fn find_caret_via_uia(src_rect: Option<&RECT>) -> Option<RECT> {
     result
 }
 
-unsafe fn compute_popup_origin(source_hwnd: HWND, popup_w: i32, popup_h: i32, dpi: i32) -> (i32, i32) {
-    let mut src_rc = RECT::default();
-    let has_src_rc = !source_hwnd.0.is_null() && GetWindowRect(source_hwnd, &mut src_rc).is_ok();
-    let src_opt = has_src_rc.then_some(&src_rc);
-
-    let caret_rc = find_caret_via_gui(source_hwnd, src_opt).or_else(|| find_caret_via_uia(src_opt));
+unsafe fn compute_popup_origin_with_caret(
+    source_hwnd: HWND,
+    src_opt: Option<&RECT>,
+    caret_rc: Option<RECT>,
+    popup_w: i32,
+    popup_h: i32,
+    dpi: i32,
+) -> (i32, i32) {
     let work = monitor_work_area_for(source_hwnd, caret_rc);
     let margin = scale_px(12, dpi);
     let offset = scale_px(10, dpi);
@@ -1051,6 +1300,18 @@ unsafe fn compute_popup_origin(source_hwnd: HWND, popup_w: i32, popup_h: i32, dp
     x = x.clamp(work.left + margin, max_x);
     y = y.clamp(work.top + margin, max_y);
     (x, y)
+}
+
+unsafe fn resolve_caret_rect(
+    source_hwnd: HWND,
+    uia_worker: &UiaCaretWorker,
+) -> (Option<RECT>, Option<RECT>) {
+    let mut src_rc = RECT::default();
+    let has_src_rc = !source_hwnd.0.is_null() && GetWindowRect(source_hwnd, &mut src_rc).is_ok();
+    let src_opt = has_src_rc.then_some(src_rc);
+    let caret_rc = find_caret_via_gui(source_hwnd, src_opt.as_ref())
+        .or_else(|| uia_worker.query_caret(src_opt, UIA_CARET_TIMEOUT));
+    (src_opt, caret_rc)
 }
 
 unsafe fn set_raw_input_enabled(hwnd: HWND, enabled: bool, active_flag: &mut bool) {
@@ -1080,63 +1341,90 @@ unsafe fn set_raw_input_enabled(hwnd: HWND, enabled: bool, active_flag: &mut boo
     }
 }
 
-unsafe fn hide_popup(hwnd: HWND, state: &mut PopupState) {
-    if state.timer_active {
-        let _ = KillTimer(hwnd, TIMER_ID);
-        state.timer_active = false;
-    }
-    if state.esc_hotkey_active {
-        let _ = UnregisterHotKey(hwnd, ESC_HOTKEY_ID);
-        state.esc_hotkey_active = false;
-    }
-    set_raw_input_enabled(hwnd, false, &mut state.raw_input_active);
-    if state.visible {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+unsafe fn hide_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>) {
+    let should_hide_window = {
+        let Ok(mut state) = state_cell.try_borrow_mut() else {
+            return;
+        };
+        if state.timer_active {
+            let _ = KillTimer(hwnd, TIMER_ID);
+            state.timer_active = false;
+        }
+        if state.esc_hotkey_active {
+            let _ = UnregisterHotKey(hwnd, ESC_HOTKEY_ID);
+            state.esc_hotkey_active = false;
+        }
+        set_raw_input_enabled(hwnd, false, &mut state.raw_input_active);
+        let was_visible = state.visible;
         state.visible = false;
+        state.original_text.clear();
+        state.page_index = 0;
+        state.remaining_ms = None;
+        state.copied_until = None;
+        state.last_wheel_flip = None;
+        was_visible
+    };
+    if should_hide_window {
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    state.original_text.clear();
-    state.page_index = 0;
-    state.remaining_ms = None;
-    state.copied_until = None;
-    state.last_wheel_flip = None;
 }
 
-unsafe fn show_popup(hwnd: HWND, state: &mut PopupState, req: ShowRequest) {
-    state.original_text = req.original;
-    state.diff = req.diff;
-    state.page_index = 0;
-    state.dark_mode = req.dark_mode;
-    state.source_hwnd = if req.source_hwnd != 0 {
+unsafe fn show_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>, req: ShowRequest) {
+    let source_hwnd = if req.source_hwnd != 0 {
         HWND(req.source_hwnd as *mut c_void)
     } else {
         GetForegroundWindow()
     };
-    state.remaining_ms = req.auto_dismiss_ms;
-    state.was_hovered = false;
-    state.copied_until = None;
-    state.last_wheel_flip = None;
+    let uia_worker = {
+        let Ok(state) = state_cell.try_borrow() else {
+            return;
+        };
+        Arc::clone(&state.uia_worker)
+    };
+    let (src_opt, caret_rc) = resolve_caret_rect(source_hwnd, &uia_worker);
 
-    compute_popup_layout(hwnd, state);
-    let (w, h) = state.popup_size;
-    let (x, y) = compute_popup_origin(state.source_hwnd, w, h, state.dpi);
+    let (x, y, w, h) = {
+        let Ok(mut state) = state_cell.try_borrow_mut() else {
+            return;
+        };
+        state.original_text = req.original;
+        state.diff = req.diff;
+        state.page_index = 0;
+        state.dark_mode = req.dark_mode;
+        state.source_hwnd = source_hwnd;
+        state.remaining_ms = req.auto_dismiss_ms;
+        state.was_hovered = false;
+        state.copied_until = None;
+        state.last_wheel_flip = None;
 
-    if state.esc_hotkey_active {
-        let _ = UnregisterHotKey(hwnd, ESC_HOTKEY_ID);
-        state.esc_hotkey_active = false;
-    }
-    if RegisterHotKey(hwnd, ESC_HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok() {
-        state.esc_hotkey_active = true;
-    }
-    set_raw_input_enabled(hwnd, true, &mut state.raw_input_active);
+        compute_popup_layout(hwnd, &mut state);
+        let (w, h) = state.popup_size;
+        let (x, y) = compute_popup_origin_with_caret(
+            state.source_hwnd,
+            src_opt.as_ref(),
+            caret_rc,
+            w,
+            h,
+            state.dpi,
+        );
 
-    if !state.timer_active {
-        if SetTimer(hwnd, TIMER_ID, 60, None) != 0 {
+        if state.esc_hotkey_active {
+            let _ = UnregisterHotKey(hwnd, ESC_HOTKEY_ID);
+            state.esc_hotkey_active = false;
+        }
+        if RegisterHotKey(hwnd, ESC_HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok() {
+            state.esc_hotkey_active = true;
+        }
+        set_raw_input_enabled(hwnd, true, &mut state.raw_input_active);
+
+        if !state.timer_active && SetTimer(hwnd, TIMER_ID, 60, None) != 0 {
             state.timer_active = true;
         }
-    }
-    state.shown_at = Instant::now();
-    state.last_tick = state.shown_at;
-    state.visible = true;
+        state.shown_at = Instant::now();
+        state.last_tick = state.shown_at;
+        state.visible = true;
+        (x, y, w, h)
+    };
 
     let _ = SetWindowPos(
         hwnd,
@@ -1148,6 +1436,7 @@ unsafe fn show_popup(hwnd: HWND, state: &mut PopupState, req: ShowRequest) {
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     let _ = InvalidateRect(hwnd, None, false);
+    let _ = UpdateWindow(hwnd);
 }
 
 fn is_pure_modifier_vk(vkey: u16) -> bool {
@@ -1475,40 +1764,58 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn step_popup_page(hwnd: HWND, state: &mut PopupState, delta: i32) {
-    let total = state.diff.pages.len();
-    if total <= 1 {
-        return;
+unsafe fn same_top_level_window(a: HWND, b: HWND) -> bool {
+    if a == b {
+        return true;
     }
-    let next = if delta < 0 {
-        state.page_index.saturating_sub(1)
-    } else {
-        (state.page_index + 1).min(total - 1)
-    };
-    if next == state.page_index {
-        return;
+    if a.0.is_null() || b.0.is_null() {
+        return false;
     }
+    let ra = GetAncestor(a, GA_ROOTOWNER);
+    let rb = GetAncestor(b, GA_ROOTOWNER);
+    !ra.0.is_null() && ra == rb
+}
 
+unsafe fn step_popup_page_cell(hwnd: HWND, state_cell: &RefCell<PopupState>, delta: i32) {
     let mut cur_rc = RECT::default();
     let has_cur = GetWindowRect(hwnd, &mut cur_rc).is_ok();
-    state.page_index = next;
-    if let Some(rem) = state.remaining_ms {
-        state.remaining_ms = Some(rem.max(3000));
-    }
+    let (x, y, w, h) = {
+        let Ok(mut state) = state_cell.try_borrow_mut() else {
+            return;
+        };
+        let total = state.diff.pages.len();
+        if total <= 1 {
+            return;
+        }
+        let next = if delta < 0 {
+            state.page_index.saturating_sub(1)
+        } else {
+            (state.page_index + 1).min(total - 1)
+        };
+        if next == state.page_index {
+            return;
+        }
 
-    compute_popup_layout(hwnd, state);
-    let (w, h) = state.popup_size;
-    let work = monitor_work_area_for(state.source_hwnd, has_cur.then_some(cur_rc));
-    let margin = scale_px(12, state.dpi);
-    let (mut x, mut y) = if has_cur {
-        (cur_rc.left, cur_rc.top)
-    } else {
-        compute_popup_origin(state.source_hwnd, w, h, state.dpi)
+        state.page_index = next;
+        if let Some(rem) = state.remaining_ms {
+            state.remaining_ms = Some(rem.max(3000));
+        }
+
+        compute_popup_layout(hwnd, &mut state);
+        let (w, h) = state.popup_size;
+        let work = monitor_work_area_for(state.source_hwnd, has_cur.then_some(cur_rc));
+        let margin = scale_px(12, state.dpi);
+        let (mut x, mut y) = if has_cur {
+            (cur_rc.left, cur_rc.top)
+        } else {
+            compute_popup_origin_with_caret(state.source_hwnd, None, None, w, h, state.dpi)
+        };
+        let max_x = (work.right - margin - w).max(work.left + margin);
+        let max_y = (work.bottom - margin - h).max(work.top + margin);
+        x = x.clamp(work.left + margin, max_x);
+        y = y.clamp(work.top + margin, max_y);
+        (x, y, w, h)
     };
-    let max_x = (work.right - margin - w).max(work.left + margin);
-    let max_y = (work.bottom - margin - h).max(work.top + margin);
-    x = x.clamp(work.left + margin, max_x);
-    y = y.clamp(work.top + margin, max_y);
 
     let _ = SetWindowPos(
         hwnd,
@@ -1520,45 +1827,47 @@ unsafe fn step_popup_page(hwnd: HWND, state: &mut PopupState, delta: i32) {
         SWP_NOACTIVATE,
     );
     let _ = InvalidateRect(hwnd, None, false);
+    let _ = UpdateWindow(hwnd);
 }
 
-unsafe extern "system" fn popup_wnd_proc(
+unsafe fn dispatch_popup_msg(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    state_ptr: *const RefCell<PopupState>,
 ) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState;
-
     match msg {
         WM_CREATE => LRESULT(0),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
             if !state_ptr.is_null() {
-                let state = &*state_ptr;
-                let mut pt = POINT::default();
-                let mut client = RECT::default();
-                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut client).is_ok() {
-                    let rel = POINT {
-                        x: pt.x - client.left,
-                        y: pt.y - client.top,
-                    };
-                    let total_pages = state.diff.pages.len();
-                    let on_prev = total_pages > 1
-                        && state.page_index > 0
-                        && PtInRect(&state.prev_btn_rect, rel).as_bool();
-                    let on_next = total_pages > 1
-                        && state.page_index + 1 < total_pages
-                        && PtInRect(&state.next_btn_rect, rel).as_bool();
-                    let on_btn = PtInRect(&state.copy_btn_rect, rel).as_bool()
-                        || PtInRect(&state.expand_btn_rect, rel).as_bool()
-                        || PtInRect(&state.close_btn_rect, rel).as_bool()
-                        || on_prev
-                        || on_next;
-                    if let Ok(cur) = LoadCursorW(None, if on_btn { IDC_HAND } else { IDC_ARROW }) {
-                        SetCursor(cur);
-                        return LRESULT(1);
+                if let Ok(state) = (*state_ptr).try_borrow() {
+                    let mut pt = POINT::default();
+                    let mut client = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut client).is_ok() {
+                        let rel = POINT {
+                            x: pt.x - client.left,
+                            y: pt.y - client.top,
+                        };
+                        let total_pages = state.diff.pages.len();
+                        let on_prev = total_pages > 1
+                            && state.page_index > 0
+                            && PtInRect(&state.prev_btn_rect, rel).as_bool();
+                        let on_next = total_pages > 1
+                            && state.page_index + 1 < total_pages
+                            && PtInRect(&state.next_btn_rect, rel).as_bool();
+                        let on_btn = PtInRect(&state.copy_btn_rect, rel).as_bool()
+                            || PtInRect(&state.expand_btn_rect, rel).as_bool()
+                            || PtInRect(&state.close_btn_rect, rel).as_bool()
+                            || on_prev
+                            || on_next;
+                        drop(state);
+                        if let Ok(cur) = LoadCursorW(None, if on_btn { IDC_HAND } else { IDC_ARROW }) {
+                            SetCursor(cur);
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
@@ -1566,68 +1875,120 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_PAINT => {
             if !state_ptr.is_null() {
-                paint_popup(hwnd, &*state_ptr);
-                return LRESULT(0);
+                if let Ok(state) = (*state_ptr).try_borrow() {
+                    paint_popup(hwnd, &state);
+                    return LRESULT(0);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_SHOW => {
             if !state_ptr.is_null() {
-                let state = &mut *state_ptr;
-                let req = state.pending_show.lock().ok().and_then(|mut g| g.take());
+                let state_cell = &*state_ptr;
+                let req = state_cell
+                    .try_borrow()
+                    .ok()
+                    .and_then(|state| lock_unpoisoned(&state.pending_show).take());
                 if let Some(req) = req {
-                    show_popup(hwnd, state, req);
+                    show_popup_cell(hwnd, state_cell, req);
                 }
             }
             LRESULT(0)
         }
         WM_APP_DISMISS => {
             if !state_ptr.is_null() {
-                hide_popup(hwnd, &mut *state_ptr);
+                hide_popup_cell(hwnd, &*state_ptr);
             }
             LRESULT(0)
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == ESC_HOTKEY_ID && !state_ptr.is_null() {
-                hide_popup(hwnd, &mut *state_ptr);
+                hide_popup_cell(hwnd, &*state_ptr);
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONUP => {
             if !state_ptr.is_null() {
-                let state = &mut *state_ptr;
+                let state_cell = &*state_ptr;
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let pt = POINT { x, y };
-                if PtInRect(&state.close_btn_rect, pt).as_bool() {
-                    hide_popup(hwnd, state);
-                } else if PtInRect(&state.expand_btn_rect, pt).as_bool() {
-                    let cb = Arc::clone(&state.on_expand);
-                    hide_popup(hwnd, state);
-                    cb();
-                } else if PtInRect(&state.copy_btn_rect, pt).as_bool() {
-                    let _ = crate::hotkey::write_clipboard_text(&state.original_text);
-                    state.copied_until = Some(Instant::now() + Duration::from_millis(700));
-                    let _ = InvalidateRect(hwnd, None, false);
-                } else if state.diff.pages.len() > 1 && PtInRect(&state.prev_btn_rect, pt).as_bool() {
-                    step_popup_page(hwnd, state, -1);
-                } else if state.diff.pages.len() > 1 && PtInRect(&state.next_btn_rect, pt).as_bool() {
-                    step_popup_page(hwnd, state, 1);
+
+                enum ClickAction {
+                    None,
+                    Close,
+                    Expand(Arc<dyn Fn() + Send + Sync>),
+                    CopyOriginal(String),
+                    PageStep(i32),
+                }
+
+                let action = {
+                    let Ok(mut state) = state_cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    if PtInRect(&state.close_btn_rect, pt).as_bool() {
+                        ClickAction::Close
+                    } else if PtInRect(&state.expand_btn_rect, pt).as_bool() {
+                        ClickAction::Expand(Arc::clone(&state.on_expand))
+                    } else if PtInRect(&state.copy_btn_rect, pt).as_bool() {
+                        state.copied_until = Some(Instant::now() + Duration::from_millis(700));
+                        ClickAction::CopyOriginal(state.original_text.clone())
+                    } else if state.diff.pages.len() > 1
+                        && PtInRect(&state.prev_btn_rect, pt).as_bool()
+                    {
+                        ClickAction::PageStep(-1)
+                    } else if state.diff.pages.len() > 1
+                        && PtInRect(&state.next_btn_rect, pt).as_bool()
+                    {
+                        ClickAction::PageStep(1)
+                    } else {
+                        ClickAction::None
+                    }
+                };
+
+                match action {
+                    ClickAction::None => {}
+                    ClickAction::Close => {
+                        hide_popup_cell(hwnd, state_cell);
+                    }
+                    ClickAction::Expand(cb) => {
+                        hide_popup_cell(hwnd, state_cell);
+                        cb();
+                    }
+                    ClickAction::CopyOriginal(orig) => {
+                        let _ = crate::hotkey::write_clipboard_text(&orig);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    ClickAction::PageStep(delta) => {
+                        step_popup_page_cell(hwnd, state_cell, delta);
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             if !state_ptr.is_null() {
-                let state = &mut *state_ptr;
-                if state.visible && state.diff.pages.len() > 1 {
-                    let delta = ((wparam.0 >> 16) as u16) as i16;
-                    if delta != 0 {
-                        step_popup_page(hwnd, state, if delta < 0 { 1 } else { -1 });
-                        state.last_wheel_flip = Some(Instant::now());
-                        return LRESULT(0);
+                let state_cell = &*state_ptr;
+                let wheel_step = {
+                    let Ok(mut state) = state_cell.try_borrow_mut() else {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    };
+                    if state.visible && state.diff.pages.len() > 1 {
+                        let delta = ((wparam.0 >> 16) as u16) as i16;
+                        if delta != 0 {
+                            state.last_wheel_flip = Some(Instant::now());
+                            Some(if delta < 0 { 1 } else { -1 })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some(step) = wheel_step {
+                    step_popup_page_cell(hwnd, state_cell, step);
+                    return LRESULT(0);
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1635,48 +1996,56 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEMOVE => LRESULT(0),
         WM_TIMER => {
             if wparam.0 == TIMER_ID && !state_ptr.is_null() {
-                let state = &mut *state_ptr;
-                if !state.visible {
-                    return LRESULT(0);
-                }
-                let now = Instant::now();
-                let dt_ms = now.saturating_duration_since(state.last_tick).as_millis() as u64;
-                state.last_tick = now;
-
-                if let Some(until) = state.copied_until {
-                    if now >= until {
-                        hide_popup(hwnd, state);
-                    }
-                    return LRESULT(0);
-                }
-
-                let fg = GetForegroundWindow();
-                if !state.source_hwnd.0.is_null() && !fg.0.is_null() && fg != state.source_hwnd && fg != hwnd {
-                    hide_popup(hwnd, state);
-                    return LRESULT(0);
-                }
-
-                if let Some(rem) = state.remaining_ms {
-                    let mut pt = POINT::default();
-                    let mut rc = RECT::default();
-                    let hovered = GetCursorPos(&mut pt).is_ok()
-                        && GetWindowRect(hwnd, &mut rc).is_ok()
-                        && PtInRect(&rc, pt).as_bool();
-
-                    if hovered {
-                        state.was_hovered = true;
+                let state_cell = &*state_ptr;
+                let should_hide = {
+                    let Ok(mut state) = state_cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    if !state.visible {
+                        false
                     } else {
-                        let mut next_rem = rem;
-                        if state.was_hovered {
-                            state.was_hovered = false;
-                            next_rem = next_rem.max(1200);
-                        }
-                        next_rem = next_rem.saturating_sub(dt_ms);
-                        state.remaining_ms = Some(next_rem);
-                        if next_rem == 0 {
-                            hide_popup(hwnd, state);
+                        let now = Instant::now();
+                        let dt_ms = now.saturating_duration_since(state.last_tick).as_millis() as u64;
+                        state.last_tick = now;
+
+                        if let Some(until) = state.copied_until {
+                            now >= until
+                        } else {
+                            let fg = GetForegroundWindow();
+                            let fg_changed = !state.source_hwnd.0.is_null()
+                                && !fg.0.is_null()
+                                && fg != hwnd
+                                && !same_top_level_window(fg, state.source_hwnd);
+                            if fg_changed {
+                                true
+                            } else if let Some(rem) = state.remaining_ms {
+                                let mut pt = POINT::default();
+                                let mut rc = RECT::default();
+                                let hovered = GetCursorPos(&mut pt).is_ok()
+                                    && GetWindowRect(hwnd, &mut rc).is_ok()
+                                    && PtInRect(&rc, pt).as_bool();
+
+                                if hovered {
+                                    state.was_hovered = true;
+                                    false
+                                } else {
+                                    let mut next_rem = rem;
+                                    if state.was_hovered {
+                                        state.was_hovered = false;
+                                        next_rem = next_rem.max(1200);
+                                    }
+                                    next_rem = next_rem.saturating_sub(dt_ms);
+                                    state.remaining_ms = Some(next_rem);
+                                    next_rem == 0
+                                }
+                            } else {
+                                false
+                            }
                         }
                     }
+                };
+                if should_hide {
+                    hide_popup_cell(hwnd, state_cell);
                 }
                 return LRESULT(0);
             }
@@ -1684,88 +2053,109 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_INPUT => {
             if !state_ptr.is_null() {
-                let state = &mut *state_ptr;
-                if state.visible {
-                    let mut size = size_of::<RAWINPUT>() as u32;
-                    let mut raw = RAWINPUT::default();
-                    let copied = GetRawInputData(
-                        HRAWINPUT(lparam.0 as *mut c_void),
-                        RID_INPUT,
-                        Some((&mut raw as *mut RAWINPUT).cast::<c_void>()),
-                        &mut size,
-                        size_of::<RAWINPUTHEADER>() as u32,
-                    );
-                    if copied != u32::MAX {
-                        if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
-                            let kb = raw.data.keyboard;
-                            const RI_KEY_BREAK_FLAG: u32 = 0x0001;
-                            let is_keydown = (kb.Flags as u32 & RI_KEY_BREAK_FLAG) == 0;
-                            if is_keydown
-                                && !is_pure_modifier_vk(kb.VKey)
-                                && state.shown_at.elapsed() >= Duration::from_millis(400)
-                            {
-                                hide_popup(hwnd, state);
-                            }
-                        } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
-                            let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
-                            const RI_MOUSE_WHEEL_FLAG: u32 = 0x0400;
-                            let click_down = (btn_flags
-                                & (RI_MOUSE_LEFT_BUTTON_DOWN
-                                    | RI_MOUSE_RIGHT_BUTTON_DOWN
-                                    | RI_MOUSE_MIDDLE_BUTTON_DOWN))
-                                != 0;
-                            if click_down {
-                                let mut pt = POINT::default();
-                                let mut rc = RECT::default();
-                                if GetCursorPos(&mut pt).is_ok()
-                                    && GetWindowRect(hwnd, &mut rc).is_ok()
-                                    && !PtInRect(&rc, pt).as_bool()
+                let state_cell = &*state_ptr;
+                enum InputAction {
+                    None,
+                    Hide,
+                    PageStep(i32),
+                }
+                let action = {
+                    let Ok(mut state) = state_cell.try_borrow_mut() else {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    };
+                    let mut next_action = InputAction::None;
+                    if state.visible {
+                        let mut size = size_of::<RAWINPUT>() as u32;
+                        let mut raw = RAWINPUT::default();
+                        let copied = GetRawInputData(
+                            HRAWINPUT(lparam.0 as *mut c_void),
+                            RID_INPUT,
+                            Some((&mut raw as *mut RAWINPUT).cast::<c_void>()),
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        );
+                        if copied != u32::MAX {
+                            if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                                let kb = raw.data.keyboard;
+                                const RI_KEY_BREAK_FLAG: u32 = 0x0001;
+                                let is_keydown = (kb.Flags as u32 & RI_KEY_BREAK_FLAG) == 0;
+                                if is_keydown
+                                    && !is_pure_modifier_vk(kb.VKey)
+                                    && state.shown_at.elapsed() >= Duration::from_millis(400)
                                 {
-                                    hide_popup(hwnd, state);
+                                    next_action = InputAction::Hide;
                                 }
-                            } else if (btn_flags & RI_MOUSE_WHEEL_FLAG) != 0
-                                && state.diff.pages.len() > 1
-                                && state
-                                    .last_wheel_flip
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
-                            {
-                                let mut pt = POINT::default();
-                                let mut rc = RECT::default();
-                                if GetCursorPos(&mut pt).is_ok()
-                                    && GetWindowRect(hwnd, &mut rc).is_ok()
-                                    && PtInRect(&rc, pt).as_bool()
+                            } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                                let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
+                                const RI_MOUSE_WHEEL_FLAG: u32 = 0x0400;
+                                let click_down = (btn_flags
+                                    & (RI_MOUSE_LEFT_BUTTON_DOWN
+                                        | RI_MOUSE_RIGHT_BUTTON_DOWN
+                                        | RI_MOUSE_MIDDLE_BUTTON_DOWN))
+                                    != 0;
+                                if click_down {
+                                    let mut pt = POINT::default();
+                                    let mut rc = RECT::default();
+                                    if GetCursorPos(&mut pt).is_ok()
+                                        && GetWindowRect(hwnd, &mut rc).is_ok()
+                                        && !PtInRect(&rc, pt).as_bool()
+                                    {
+                                        next_action = InputAction::Hide;
+                                    }
+                                } else if (btn_flags & RI_MOUSE_WHEEL_FLAG) != 0
+                                    && state.diff.pages.len() > 1
+                                    && state
+                                        .last_wheel_flip
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
                                 {
-                                    let delta =
-                                        raw.data.mouse.Anonymous.Anonymous.usButtonData as i16;
-                                    if delta != 0 {
-                                        step_popup_page(
-                                            hwnd,
-                                            state,
-                                            if delta < 0 { 1 } else { -1 },
-                                        );
-                                        state.last_wheel_flip = Some(Instant::now());
+                                    let mut pt = POINT::default();
+                                    let mut rc = RECT::default();
+                                    if GetCursorPos(&mut pt).is_ok()
+                                        && GetWindowRect(hwnd, &mut rc).is_ok()
+                                        && PtInRect(&rc, pt).as_bool()
+                                    {
+                                        let delta =
+                                            raw.data.mouse.Anonymous.Anonymous.usButtonData as i16;
+                                        if delta != 0 {
+                                            state.last_wheel_flip = Some(Instant::now());
+                                            next_action =
+                                                InputAction::PageStep(if delta < 0 { 1 } else { -1 });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    next_action
+                };
+                match action {
+                    InputAction::None => {}
+                    InputAction::Hide => hide_popup_cell(hwnd, state_cell),
+                    InputAction::PageStep(step) => step_popup_page_cell(hwnd, state_cell, step),
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
+            // External WM_CLOSE (e.g. Alt+F4 if somehow focused) hides rather than killing the popup thread.
             if !state_ptr.is_null() {
-                hide_popup(hwnd, &mut *state_ptr);
+                hide_popup_cell(hwnd, &*state_ptr);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHUTDOWN => {
+            if !state_ptr.is_null() {
+                hide_popup_cell(hwnd, &*state_ptr);
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             if !state_ptr.is_null() {
-                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut PopupState;
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RefCell<PopupState>;
                 if !ptr.is_null() {
-                    let mut boxed = Box::from_raw(ptr);
-                    hide_popup(hwnd, &mut boxed);
+                    let boxed = Box::from_raw(ptr);
+                    hide_popup_cell(hwnd, &boxed);
                 }
             }
             PostQuitMessage(0);
@@ -1775,15 +2165,26 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
+    catch_unwind(AssertUnwindSafe(|| {
+        dispatch_popup_msg(hwnd, msg, wparam, lparam, state_ptr)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
 fn popup_thread_main(
     pending_show: Arc<Mutex<Option<ShowRequest>>>,
     on_expand: Arc<dyn Fn() + Send + Sync>,
+    uia_worker: Arc<UiaCaretWorker>,
     ready_tx: mpsc::Sender<isize>,
 ) {
     unsafe {
-        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let _com_guard = com_ok.then_some(ComGuard);
-
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name: PCWSTR = w!("LlmGrammarlyDiffPopup");
 
@@ -1824,7 +2225,11 @@ fn popup_thread_main(
             }
         };
 
-        let boxed = Box::new(PopupState::new(pending_show, on_expand));
+        let boxed = Box::new(RefCell::new(PopupState::new(
+            pending_show,
+            on_expand,
+            uia_worker,
+        )));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
         apply_rounded_corners(hwnd);
 
@@ -1994,5 +2399,125 @@ mod tests {
         );
         assert!(!d_mismatch.pages.is_empty());
         assert!(rendered_all(&d_mismatch).contains("Fixed"));
+    }
+
+    #[test]
+    fn uia_caret_worker_times_out_short_circuits_while_busy_and_recovers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release_slow = Arc::new(AtomicBool::new(false));
+        let in_slow = Arc::new(AtomicBool::new(false));
+        let calls_c = Arc::clone(&calls);
+        let release_c = Arc::clone(&release_slow);
+        let in_slow_c = Arc::clone(&in_slow);
+
+        let worker = UiaCaretWorker::with_runner(move |_src| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                in_slow_c.store(true, Ordering::SeqCst);
+                while !release_c.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                in_slow_c.store(false, Ordering::SeqCst);
+            }
+            Some(RECT {
+                left: 100 + n as i32,
+                top: 200,
+                right: 102 + n as i32,
+                bottom: 220,
+            })
+        });
+
+        // 1. Fast query succeeds.
+        let r0 = worker.query_caret(None, Duration::from_millis(200));
+        assert_eq!(r0.map(|r| r.left), Some(100));
+
+        // 2. Slow query exceeds caller timeout and returns None promptly.
+        let t0 = Instant::now();
+        let r1 = worker.query_caret(None, Duration::from_millis(35));
+        assert!(r1.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(250));
+
+        // Ensure the worker is still inside the slow call.
+        for _ in 0..20 {
+            if in_slow.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. While busy, a new query short-circuits immediately (0ms) without queuing.
+        let t1 = Instant::now();
+        let r_busy = worker.query_caret(None, Duration::from_millis(200));
+        assert!(r_busy.is_none());
+        assert!(t1.elapsed() < Duration::from_millis(30));
+
+        // 4. Once the stalled call finishes, subsequent queries recover and succeed.
+        release_slow.store(true, Ordering::SeqCst);
+        for _ in 0..40 {
+            if !in_slow.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Small grace for worker to clear `busy = false` after runner returns.
+        let mut recovered = None;
+        for _ in 0..20 {
+            if let Some(rc) = worker.query_caret(None, Duration::from_millis(200)) {
+                recovered = Some(rc);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(recovered.map(|r| r.left), Some(102));
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn rect_looks_plausible_handles_bounds_and_extremes_without_overflow() {
+        let bounds = RECT {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        assert!(rect_looks_plausible(
+            &RECT {
+                left: 120,
+                top: 150,
+                right: 122,
+                bottom: 170,
+            },
+            Some(&bounds)
+        ));
+        assert!(!rect_looks_plausible(
+            &RECT {
+                left: 500,
+                top: 900,
+                right: 502,
+                bottom: 920,
+            },
+            Some(&bounds)
+        ));
+        assert!(!rect_looks_plausible(
+            &RECT {
+                left: i32::MIN,
+                top: i32::MIN,
+                right: i32::MAX,
+                bottom: i32::MAX,
+            },
+            Some(&bounds)
+        ));
+        assert!(!rect_looks_plausible(
+            &RECT {
+                left: 200,
+                top: 200,
+                right: 200,
+                bottom: 200,
+            },
+            None
+        ));
     }
 }

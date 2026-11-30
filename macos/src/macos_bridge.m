@@ -1214,12 +1214,14 @@ static bool query_focused_caret_cocoa_rect(NSRect *out_rect) {
     if (sys_wide == NULL) {
         return false;
     }
+    AXUIElementSetMessagingTimeout(sys_wide, 0.15f);
     CFTypeRef focused = NULL;
     CFTypeRef range_val = NULL;
     CFTypeRef bounds_val = NULL;
     bool ok = false;
 
     if (AXUIElementCopyAttributeValue(sys_wide, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess && focused != NULL) {
+        AXUIElementSetMessagingTimeout((AXUIElementRef)focused, 0.15f);
         if (AXUIElementCopyAttributeValue((AXUIElementRef)focused, kAXSelectedTextRangeAttribute, &range_val) == kAXErrorSuccess && range_val != NULL) {
             if (AXUIElementCopyParameterizedAttributeValue((AXUIElementRef)focused, kAXBoundsForRangeParameterizedAttribute, range_val, &bounds_val) == kAXErrorSuccess && bounds_val != NULL) {
                 CGRect cg_rc = CGRectZero;
