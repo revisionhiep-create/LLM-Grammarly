@@ -4,6 +4,10 @@ A fast, local, private Windows & macOS grammar and spelling corrector written in
 
 Use **Live Fix** to press a system-wide hotkey in any text field (with automatic image protection and optional contextual wrong-word fixing), switch to **Review Docs** to inspect and apply local AI fixes across `.txt`, `.md`, and `.docx` files with word diffs, formatting preservation, and automatic backups, or add custom terms to **Ignore Words** so usernames, slang, and jargon stay untouched — no cloud APIs, no Python runtime, and no external Ollama server required.
 
+- **Download for Windows (x64)**: [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly.exe)
+- **Download for macOS (Apple Silicon & Intel)**: [`LLM-Grammarly-macOS.dmg`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly-macOS.dmg)
+- **GitHub Releases**: [Latest Release](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest) · [All Releases](https://github.com/revisionhiep-create/LLM-Grammarly/releases)
+
 ---
 
 ## Demo Video
@@ -44,12 +48,12 @@ A single self-contained Universal macOS `.app` (`arm64` + `x86_64`, macOS 12+) w
 
 No installation, Python, or external dependencies required — just download and run:
 
-- **Direct Download (Latest Windows)**: [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/raw/main/LLM-Grammarly.exe) (Windows 10/11 64-bit; Vulkan GPU recommended, automatic CPU fallback built in)
-- **Release Archive**: [GitHub Releases](https://github.com/revisionhiep-create/LLM-Grammarly/releases)
+- **Direct Download (Latest Windows)**: [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly.exe) (Windows 10/11 64-bit; Vulkan GPU recommended, automatic CPU fallback built in)
+- **GitHub Releases (Windows & macOS)**: [Latest Release](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest) · [All Releases](https://github.com/revisionhiep-create/LLM-Grammarly/releases)
 
 ### Launching via File Explorer
 
-1. **Download `LLM-Grammarly.exe`** from the link above.
+1. **Download [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly.exe)** from GitHub Releases.
 2. **Open File Explorer** (press **`Win + E`** or click the folder icon on your taskbar) and go to your **Downloads** folder.
 3. **Move `LLM-Grammarly.exe` to its own folder (recommended)** — for example, create `C:\Users\<YourName>\LLM-Grammarly` and drag `LLM-Grammarly.exe` into it.
    > **Why?** By default, the app stores its ~2.52 GB `.gguf` AI model and document `Backups\` folder alongside `LLM-Grammarly.exe` (automatically falling back to `%LOCALAPPDATA%\LLM Grammarly\Backups` if the `.exe` folder is read-only), so keeping it in a dedicated folder keeps your Downloads folder tidy.
@@ -232,7 +236,7 @@ LLM-Grammarly/
         └── ignore_words.rs           # Protected-span matcher, prompt hint builder & deterministic token-alignment restorer
 ```
 
-> **Note**: Large model files (`*.gguf`, `*.gguf.part`) are excluded from git history via `.gitignore`. Prebuilt [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/raw/main/LLM-Grammarly.exe) is tracked directly on `main`, and Universal macOS builds (`LLM-Grammarly-macOS.dmg`) plus archived builds are published on [GitHub Releases](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest).
+> **Note**: Large model files (`*.gguf`, `*.gguf.part`) are excluded from git history via `.gitignore`. Prebuilt [`LLM-Grammarly.exe`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly.exe) is tracked on `main` and attached alongside Universal macOS builds ([`LLM-Grammarly-macOS.dmg`](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest/download/LLM-Grammarly-macOS.dmg)) on [GitHub Releases](https://github.com/revisionhiep-create/LLM-Grammarly/releases/latest).
 
 ---
 
