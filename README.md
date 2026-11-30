@@ -12,9 +12,9 @@ Use **Live Fix** to press a system-wide hotkey in any text field (with automatic
 
 ## Demo Video
 
-[![Watch the LLM-Grammarly Demo on YouTube](assets/demo-thumbnail-v4.jpg)](https://www.youtube.com/watch?v=wODhHUNj1fM)
+[![Watch the LLM-Grammarly Demo on YouTube](assets/demo-thumbnail-v5.jpg)](https://youtu.be/zjUS3wa7yuY)
 
-▶ **[Watch the demo on YouTube](https://www.youtube.com/watch?v=wODhHUNj1fM)** — GitHub download & unblock, one-click Hugging Face download (pause/resume & Vulkan/Metal), GPU/CPU presets, compute modes & custom hotkeys, Live Fix & Highlight Mode in any text editor, Review Docs (`.txt`/`.md`/`.docx` batch diffs, Rewrite for Clarity whole-file fix & timestamped backups), and Ignore Words (custom terms & social `@mentions`/`#hashtags` protection).
+▶ **[Watch the demo on YouTube](https://youtu.be/zjUS3wa7yuY)** — Portable GitHub download & quick setup, F8 Live Fix with instant floating word-diff popup, Review Docs (`.docx`/`.md`/`.txt`) batch diffs with automatic backups, and Ignore Words lore/name protection.
 
 ---
 
