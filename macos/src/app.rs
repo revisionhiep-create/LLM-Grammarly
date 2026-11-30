@@ -23,8 +23,8 @@ use crate::controller::{
     controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, LastFixDiff, SharedState,
 };
 use crate::doc_review::{
-    length_deviation_pct, save_document, save_document_as, spawn_review_worker, DiffOp, DocFormat,
-    DocWorkerEvent, LoadedDocument, ReviewDecision, ReviewScope,
+    save_document, save_document_as, spawn_review_worker, DiffOp, DocFormat, DocWorkerEvent,
+    LoadedDocument, ReviewDecision, ReviewScope,
 };
 use crate::hotkey::HotkeyController;
 use crate::icon;
@@ -202,7 +202,7 @@ impl ModelFileCache {
         let phase_changed = self.last_phase_tag != tag;
         let ttl_expired = self
             .checked_at
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(1));
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
 
         if path_changed || phase_changed || ttl_expired {
             self.path = preview_path.cloned();
@@ -854,24 +854,7 @@ impl KeyboardLlmApp {
             return;
         }
 
-        let mut work_items: Vec<(usize, usize, String)> = Vec::new();
-        let total_batches = match scope {
-            ReviewScope::OneBatch => {
-                let b_idx = self.doc_state.current_batch.min(doc.batches.len() - 1);
-                for &item_idx in &doc.batches[b_idx].item_indices {
-                    work_items.push((0, item_idx, doc.items[item_idx].original.clone()));
-                }
-                1
-            }
-            ReviewScope::WholeFile => {
-                for (b_idx, batch) in doc.batches.iter().enumerate() {
-                    for &item_idx in &batch.item_indices {
-                        work_items.push((b_idx, item_idx, doc.items[item_idx].original.clone()));
-                    }
-                }
-                doc.batches.len()
-            }
-        };
+        let (work_items, total_batches) = doc.build_work_items(scope, self.doc_state.current_batch);
 
         let total_items = work_items.len();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1145,49 +1128,12 @@ impl KeyboardLlmApp {
                     auto_accept_unflagged,
                 } => {
                     if let Some(doc) = self.doc_state.doc.as_mut() {
-                        if let Some(item) = doc.items.get_mut(item_index) {
-                            match res {
-                                Ok(fixed) => {
-                                    let changed = fixed != item.original;
-                                    item.diff_ops = if changed {
-                                        crate::doc_review::compute_word_diff(&item.original, &fixed)
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let delta = if changed {
-                                        length_deviation_pct(&item.original, &fixed)
-                                    } else {
-                                        None
-                                    };
-                                    item.length_delta_pct = delta;
-                                    item.error = None;
-                                    let sanity_flagged = changed
-                                        && crate::llm::check_output_sanity(
-                                            self.doc_state.active_run_prompt_mode,
-                                            &item.original,
-                                            &fixed,
-                                        )
-                                        .is_some();
-                                    item.decision = if changed
-                                        && auto_accept_unflagged
-                                        && delta.is_none()
-                                        && !sanity_flagged
-                                    {
-                                        ReviewDecision::Accepted
-                                    } else {
-                                        ReviewDecision::Pending
-                                    };
-                                    item.suggested = Some(fixed);
-                                }
-                                Err(err_msg) => {
-                                    item.error = Some(err_msg);
-                                    item.suggested = None;
-                                    item.diff_ops.clear();
-                                    item.length_delta_pct = None;
-                                    item.decision = ReviewDecision::Pending;
-                                }
-                            }
-                        }
+                        doc.apply_review_result(
+                            item_index,
+                            res,
+                            self.doc_state.active_run_prompt_mode,
+                            auto_accept_unflagged,
+                        );
                     }
                 }
                 DocWorkerEvent::Finished { cancelled } => {
@@ -1262,6 +1208,7 @@ impl KeyboardLlmApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_review_docs_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -1903,7 +1850,7 @@ impl KeyboardLlmApp {
                                                 let ops = &item.diff_ops;
                                                 if allow_sbs && self.doc_state.side_by_side {
                                                     let (orig_job, sug_job) =
-                                                        build_side_diff_jobs(&ops, theme);
+                                                        build_side_diff_jobs(ops, theme);
                                                     ui.columns(2, |cols| {
                                                         cols[0].label(text_semibold(
                                                             "Original",
@@ -1919,7 +1866,7 @@ impl KeyboardLlmApp {
                                                         cols[1].label(sug_job);
                                                     });
                                                 } else {
-                                                    let job = build_inline_diff_job(&ops, theme);
+                                                    let job = build_inline_diff_job(ops, theme);
                                                     ui.label(job);
                                                 }
 
@@ -2881,6 +2828,7 @@ impl KeyboardLlmApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_settings_general(
         &mut self,
         ui: &mut egui::Ui,
@@ -3733,7 +3681,7 @@ impl eframe::App for KeyboardLlmApp {
         self.flush_dirty_config(false);
         if self
             .accessibility_checked_at
-            .map_or(true, |t| t.elapsed() >= Duration::from_secs(1))
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
         {
             self.accessibility_trusted = crate::hotkey::is_accessibility_trusted();
             self.accessibility_checked_at = Some(Instant::now());
@@ -3850,14 +3798,14 @@ impl eframe::App for KeyboardLlmApp {
         let model_supports_wrong_words = if is_on {
             active_model_path
                 .as_deref()
-                .map_or(true, model_path_supports_wrong_word_fix)
+                .is_none_or(model_path_supports_wrong_word_fix)
         } else {
             supports_wrong_word_fix(normalized_preview.as_deref())
         };
         let model_supports_rewrite_clarity = if is_on {
             active_model_path
                 .as_deref()
-                .map_or(true, model_path_supports_rewrite_clarity)
+                .is_none_or(model_path_supports_rewrite_clarity)
         } else {
             supports_rewrite_clarity(normalized_preview.as_deref())
         };

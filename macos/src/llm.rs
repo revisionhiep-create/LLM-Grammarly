@@ -12,15 +12,15 @@ use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDeviceType};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{ComputeMode, IgnoreWordEntry};
 use crate::ignore_words::{
     extract_unique_protected_terms, find_protected_spans, format_prompt_hint,
-    restore_protected_spans,
+    restore_protected_spans, ProtectedSpan,
 };
 
 const N_CTX: u32 = 4096;
@@ -243,6 +243,34 @@ enum SessionExit {
     Shutdown,
 }
 
+pub trait TextFixer: Send + Sync {
+    fn fix_text_with_options(
+        &self,
+        text: String,
+        mode: PromptMode,
+        preserve_markdown: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(String, u128)>;
+}
+
+fn recv_fix_response_with_timeout(
+    reply_rx: &Receiver<Result<(String, u128)>>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<(String, u128)> {
+    match reply_rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err(anyhow!(
+                "LLM request timed out after {:.1}s",
+                timeout.as_secs_f64()
+            ))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(anyhow!("LLM worker dropped fix response")),
+    }
+}
+
 pub struct LlmHandle {
     tx: Sender<LlmCmd>,
     ignore_words: Arc<Mutex<Vec<IgnoreWordEntry>>>,
@@ -317,11 +345,46 @@ impl LlmHandle {
             .map_err(|_| anyhow!("LLM worker dropped fix response"))?
     }
 
+    #[allow(dead_code)]
+    pub fn fix_text_with_timeout(
+        &self,
+        text: String,
+        mode: PromptMode,
+        preserve_markdown: bool,
+        cancel: Option<Arc<AtomicBool>>,
+        timeout: Duration,
+    ) -> Result<(String, u128)> {
+        let shared_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(LlmCmd::FixText {
+                text,
+                mode,
+                preserve_markdown,
+                cancel: Some(Arc::clone(&shared_cancel)),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("LLM worker thread stopped"))?;
+        recv_fix_response_with_timeout(&reply_rx, &shared_cancel, timeout)
+    }
+
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(LlmCmd::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+impl TextFixer for LlmHandle {
+    fn fix_text_with_options(
+        &self,
+        text: String,
+        mode: PromptMode,
+        preserve_markdown: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(String, u128)> {
+        LlmHandle::fix_text_with_options(self, text, mode, preserve_markdown, cancel)
     }
 }
 
@@ -767,15 +830,13 @@ fn warmup_context(
         decode_prompt_tokens(ctx, batch, &tokens)?;
 
         let mut sampler = LlamaSampler::greedy();
-        let mut n_cur = tokens.len() as i32;
-        for _ in 0..3 {
+        for n_cur in (tokens.len() as i32..).take(3) {
             let token = sampler.sample(ctx, batch.n_tokens() - 1);
             if vocab.is_eog(token) {
                 break;
             }
             batch.clear();
             batch.add(token, n_cur, &[0], true)?;
-            n_cur += 1;
             ctx.decode(batch).context("Warmup decode failed")?;
         }
     }
@@ -900,12 +961,15 @@ pub fn clean_output_with_tag(
 
     out = strip_outer_code_fence(&out, original_core);
 
-    if !original_core.starts_with('"') && !original_core.ends_with('"') {
-        if out.starts_with('"') && out.ends_with('"') && out.len() >= 2 {
-            let inner = &out[1..out.len() - 1];
-            if !inner.contains('"') || original_core.contains('"') {
-                out = inner.trim().to_string();
-            }
+    if !original_core.starts_with('"')
+        && !original_core.ends_with('"')
+        && out.starts_with('"')
+        && out.ends_with('"')
+        && out.len() >= 2
+    {
+        let inner = &out[1..out.len() - 1];
+        if !inner.contains('"') || original_core.contains('"') {
+            out = inner.trim().to_string();
         }
     }
 
@@ -968,6 +1032,11 @@ pub fn check_output_sanity(
     for tag in [format!("<{chosen_tag}>"), format!("</{chosen_tag}>")] {
         if cand_lower.contains(&tag) && !orig_lower.contains(&tag) {
             return Some("model echoed prompt tags");
+        }
+    }
+    for tag in ["<think>", "</think>"] {
+        if cand_lower.contains(tag) && !orig_lower.contains(tag) {
+            return Some("model echoed thinking tags");
         }
     }
 
@@ -1077,8 +1146,27 @@ pub fn check_output_sanity(
 
 /// Checks whether a `GrammarOnly` candidate looks like assistant commentary,
 /// refusal, runaway expansion, or severe truncation rather than corrected text.
+#[allow(dead_code)]
 pub fn check_grammar_output_sanity(original: &str, candidate: &str) -> Option<&'static str> {
     check_output_sanity(PromptMode::GrammarOnly, original, candidate)
+}
+
+fn postprocess_raw_output(
+    raw_output: &str,
+    core_lf: &str,
+    delimiter_tag: Option<&str>,
+    preserve_markdown: bool,
+    protected_spans: &[ProtectedSpan],
+) -> String {
+    let cleaned_core = clean_output_with_tag(raw_output, core_lf, delimiter_tag);
+    let cleaned_core = strip_unwanted_inline_backticks(&cleaned_core, core_lf, preserve_markdown);
+    if cleaned_core.is_empty() {
+        core_lf.to_string()
+    } else if !protected_spans.is_empty() {
+        restore_protected_spans(core_lf, &cleaned_core, protected_spans)
+    } else {
+        cleaned_core
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,11 +1217,10 @@ fn infer_once(
     decode_prompt_tokens(ctx, batch, &prompt_tokens)?;
 
     let mut sampler = LlamaSampler::greedy();
-    let mut n_cur = prompt_tokens.len() as i32;
     let mut output_bytes: Vec<u8> = Vec::with_capacity(core_lf.len() + 32);
     let mut stopped_cleanly = false;
 
-    for _ in 0..max_new_tokens {
+    for n_cur in (prompt_tokens.len() as i32..).take(max_new_tokens) {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             bail!("Review cancelled");
         }
@@ -1153,7 +1240,6 @@ fn infer_once(
 
         batch.clear();
         batch.add(token, n_cur, &[0], true)?;
-        n_cur += 1;
         ctx.decode(batch)
             .context("Failed to decode generated token")?;
     }
@@ -1163,34 +1249,24 @@ fn infer_once(
     }
 
     let raw_output = String::from_utf8_lossy(&output_bytes);
-    let cleaned_core = clean_output_with_tag(&raw_output, core_lf, Some(&spec.tag));
-    let cleaned_core = strip_unwanted_inline_backticks(&cleaned_core, core_lf, preserve_markdown);
-    if cleaned_core.is_empty() {
-        Ok(core_lf.to_string())
-    } else if !protected_spans.is_empty() {
-        Ok(restore_protected_spans(
-            core_lf,
-            &cleaned_core,
-            &protected_spans,
-        ))
-    } else {
-        Ok(cleaned_core)
-    }
+    Ok(postprocess_raw_output(
+        &raw_output,
+        core_lf,
+        Some(&spec.tag),
+        preserve_markdown,
+        &protected_spans,
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_fix(
-    model: &LlamaModel,
-    ctx: &mut LlamaContext<'_>,
-    batch: &mut LlamaBatch<'_>,
-    n_ctx: usize,
-    prompt_cfg: &PromptConfig,
+fn run_fix_with_backend<F>(
     mode: PromptMode,
-    preserve_markdown: bool,
     original_text: &str,
-    ignore_words: &[IgnoreWordEntry],
     cancel: Option<&AtomicBool>,
-) -> Result<(String, u128)> {
+    mut infer_fn: F,
+) -> Result<(String, u128)>
+where
+    F: FnMut(&str) -> Result<String>,
+{
     let started = Instant::now();
     if original_text.trim().is_empty() {
         return Ok((original_text.to_string(), 0));
@@ -1200,18 +1276,7 @@ fn run_fix(
     let (leading_ws, core, trailing_ws) = split_outer_whitespace(original_text);
     let core_lf = core.replace("\r\n", "\n");
 
-    let mut cleaned_core = infer_once(
-        model,
-        ctx,
-        batch,
-        n_ctx,
-        prompt_cfg,
-        mode,
-        preserve_markdown,
-        &core_lf,
-        ignore_words,
-        cancel,
-    )?;
+    let mut cleaned_core = infer_fn(&core_lf)?;
 
     // Safety net: if the model collapsed explicit line breaks into a single line, fix line-by-line.
     if core_lf.contains('\n') && !cleaned_core.contains('\n') {
@@ -1224,18 +1289,7 @@ fn run_fix(
             if l_core.is_empty() {
                 fixed_lines.push(line.to_string());
             } else {
-                let fixed = infer_once(
-                    model,
-                    ctx,
-                    batch,
-                    n_ctx,
-                    prompt_cfg,
-                    mode,
-                    preserve_markdown,
-                    l_core,
-                    ignore_words,
-                    cancel,
-                )?;
+                let fixed = infer_fn(l_core)?;
                 let line_fixed = if check_output_sanity(mode, l_core, &fixed).is_some() {
                     l_core.to_string()
                 } else {
@@ -1255,6 +1309,35 @@ fn run_fix(
 
     let final_text = format!("{leading_ws}{restored_core}{trailing_ws}");
     Ok((final_text, started.elapsed().as_millis()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fix(
+    model: &LlamaModel,
+    ctx: &mut LlamaContext<'_>,
+    batch: &mut LlamaBatch<'_>,
+    n_ctx: usize,
+    prompt_cfg: &PromptConfig,
+    mode: PromptMode,
+    preserve_markdown: bool,
+    original_text: &str,
+    ignore_words: &[IgnoreWordEntry],
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, u128)> {
+    run_fix_with_backend(mode, original_text, cancel, |input| {
+        infer_once(
+            model,
+            ctx,
+            batch,
+            n_ctx,
+            prompt_cfg,
+            mode,
+            preserve_markdown,
+            input,
+            ignore_words,
+            cancel,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1649,5 +1732,188 @@ mod tests {
             ),
             Some("model returned commentary")
         );
+        assert_eq!(
+            check_output_sanity(
+                PromptMode::GrammarOnly,
+                "Fix this line.",
+                "<think>analyzing the grammar..."
+            ),
+            Some("model echoed thinking tags")
+        );
+        assert_eq!(
+            check_output_sanity(
+                PromptMode::RewriteClarity,
+                "Fix this line.",
+                "Fix this line.</think>"
+            ),
+            Some("model echoed thinking tags")
+        );
+        assert_eq!(
+            check_output_sanity(
+                PromptMode::GrammarOnly,
+                "Explain </think> tag.",
+                "Explain the </think> tag."
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prompt_mode_routing_builds_distinct_qwen_payloads_for_each_mode_and_markdown_flag() {
+        let modes = [
+            (
+                PromptMode::GrammarOnly,
+                "literal proofreader",
+                "Proofread every sentence and line",
+            ),
+            (
+                PromptMode::GrammarAndWrongWords,
+                "contextual proofreader",
+                "wrong homophone or muscle-memory word",
+            ),
+            (
+                PromptMode::RewriteClarity,
+                "literal editor",
+                "Rewrite the literal text",
+            ),
+        ];
+
+        for (mode, sys_marker, user_marker) in modes {
+            for preserve_md in [false, true] {
+                let spec = build_prompt_spec(
+                    mode,
+                    preserve_md,
+                    "Please check shadowfox <text>data</text>",
+                    &["shadowfox"],
+                );
+                assert_eq!(spec.tag, "input_text");
+                assert!(spec.system_prompt.contains(sys_marker));
+                assert!(spec.system_prompt.contains("shadowfox"));
+                assert!(spec.user_prefix.contains(user_marker));
+
+                if preserve_md {
+                    assert!(spec.system_prompt.contains("Preserve all Markdown syntax"));
+                } else if mode != PromptMode::RewriteClarity {
+                    assert!(spec
+                        .system_prompt
+                        .contains("Do not add Markdown formatting or backticks."));
+                }
+
+                let (prefix, suffix) = build_qwen_prefix_and_suffix(&spec);
+                assert!(prefix.starts_with("<|im_start|>system\n"));
+                assert!(prefix.contains("<|im_start|>user\n"));
+                assert!(prefix.ends_with(&spec.user_prefix));
+                assert_eq!(
+                    suffix,
+                    "\n</input_text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recv_fix_response_with_timeout_handles_ok_timeout_and_disconnect() {
+        let (tx_ok, rx_ok) = mpsc::channel();
+        let cancel_ok = AtomicBool::new(false);
+        tx_ok.send(Ok(("Fixed.".to_string(), 12))).unwrap();
+        let res = recv_fix_response_with_timeout(&rx_ok, &cancel_ok, Duration::from_millis(50));
+        assert_eq!(res.unwrap(), ("Fixed.".to_string(), 12));
+        assert!(!cancel_ok.load(Ordering::Relaxed));
+
+        // Stalled sender triggers timeout and marks cancel flag so worker aborts.
+        let (_tx_stall, rx_stall) = mpsc::channel::<Result<(String, u128)>>();
+        let cancel_stall = AtomicBool::new(false);
+        let err =
+            recv_fix_response_with_timeout(&rx_stall, &cancel_stall, Duration::from_millis(20))
+                .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(cancel_stall.load(Ordering::Relaxed));
+
+        // Dropped sender returns disconnect error without setting cancel.
+        let (tx_drop, rx_drop) = mpsc::channel::<Result<(String, u128)>>();
+        drop(tx_drop);
+        let cancel_drop = AtomicBool::new(false);
+        let err_drop =
+            recv_fix_response_with_timeout(&rx_drop, &cancel_drop, Duration::from_millis(50))
+                .unwrap_err();
+        assert!(err_drop.to_string().contains("dropped fix response"));
+        assert!(!cancel_drop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn postprocess_and_run_fix_with_mock_backend_handle_crlf_fallback_and_errors() {
+        // Empty output falls back to original core; protected terms and plain-text backtick stripping apply.
+        let spans = find_protected_spans(
+            "run shadowfox now",
+            &[IgnoreWordEntry {
+                word: "shadowfox".to_string(),
+                match_case: false,
+                ignore_word_boundary: false,
+            }],
+        );
+        assert_eq!(
+            postprocess_raw_output("   ", "run shadowfox now", Some("text"), false, &spans),
+            "run shadowfox now"
+        );
+        assert_eq!(
+            postprocess_raw_output(
+                "<text>Run `Shadow` now.</text>",
+                "run shadowfox now",
+                Some("text"),
+                false,
+                &spans
+            ),
+            "Run shadowfox now."
+        );
+
+        // CRLF & outer whitespace preservation + multiline collapse recovery + per-line commentary rejection.
+        let input = "  line one typo\r\n\r\n  line two bad\r\nline three typo  ";
+        let mut calls: Vec<String> = Vec::new();
+        let (out, _ms) = run_fix_with_backend(PromptMode::GrammarOnly, input, None, |chunk| {
+            calls.push(chunk.to_string());
+            if chunk.contains('\n') {
+                // Simulate model collapsing all lines onto one line.
+                Ok("Line one typo Line two bad Line three typo".to_string())
+            } else if chunk == "line one typo" {
+                Ok("Line one fixed.".to_string())
+            } else if chunk == "line two bad" {
+                // Simulate invalid assistant commentary on line 2 -> keep original line 2.
+                Ok("Here is the corrected text: Line two good.".to_string())
+            } else {
+                Ok("Line three fixed.".to_string())
+            }
+        })
+        .unwrap();
+
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            out,
+            "  Line one fixed.\r\n\r\n  line two bad\r\nLine three fixed.  "
+        );
+
+        // Backend error propagates cleanly.
+        let err = run_fix_with_backend(PromptMode::GrammarOnly, "helo", None, |_| {
+            bail!("Model output was truncated before finishing")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("truncated"));
+
+        // Cancellation during multiline line-by-line fallback aborts with Review cancelled.
+        let cancel = AtomicBool::new(false);
+        let cancel_err = run_fix_with_backend(
+            PromptMode::GrammarOnly,
+            "first\nsecond",
+            Some(&cancel),
+            |chunk| {
+                if chunk.contains('\n') {
+                    Ok("collapsed".to_string())
+                } else {
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok("First.".to_string())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
     }
 }

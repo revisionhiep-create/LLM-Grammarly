@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-/// Pure-Rust procedural icon renderer shared between build.rs (PE .ico) and runtime UI/tray/taskbar.
-/// Produces tightly anti-aliased RGBA8 buffers in neutral stone/charcoal tones.
+//! Pure-Rust procedural icon renderer shared between build.rs (PE .ico) and runtime UI/tray/taskbar.
+//! Produces tightly anti-aliased RGBA8 buffers in neutral stone/charcoal tones.
 
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)

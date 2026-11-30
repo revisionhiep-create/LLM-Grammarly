@@ -761,7 +761,7 @@ pub fn restore_protected_spans(
         .map(|sp| &original[sp.start..sp.end])
         .filter(|slice| !slice.is_empty() && seen_protected.insert(*slice))
         .collect();
-    protected_texts.sort_by(|a, b| b.len().cmp(&a.len()));
+    protected_texts.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     let orig = tokenize_with_protected(original, spans);
     let out = tokenize_output_preserving_protected(llm_output, &protected_texts);

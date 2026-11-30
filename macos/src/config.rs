@@ -610,14 +610,16 @@ mod tests {
         assert!(legacy_cfg.window.is_none());
         assert!(legacy_cfg.minimize_to_tray_on_close);
 
-        let mut cfg = AppConfig::default();
-        cfg.window = Some(WindowState {
-            x: 1920,
-            y: 120,
-            width: 500.0,
-            height: 510.0,
-            maximized: false,
-        });
+        let cfg = AppConfig {
+            window: Some(WindowState {
+                x: 1920,
+                y: 120,
+                width: 500.0,
+                height: 510.0,
+                maximized: false,
+            }),
+            ..Default::default()
+        };
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.window, cfg.window);
@@ -634,8 +636,10 @@ mod tests {
         assert!(decoded_missing.dark_mode);
 
         for mode in [false, true] {
-            let mut cfg = AppConfig::default();
-            cfg.dark_mode = mode;
+            let cfg = AppConfig {
+                dark_mode: mode,
+                ..Default::default()
+            };
             let encoded = serde_json::to_string(&cfg).unwrap();
             let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded.dark_mode, mode);
@@ -656,22 +660,24 @@ mod tests {
         assert!(decoded_legacy.toggle_power_hotkey.is_none());
         assert!(decoded_legacy.toggle_highlight_hotkey.is_none());
 
-        let mut cfg = AppConfig::default();
-        cfg.fix_highlighted_only = true;
-        cfg.toggle_power_hotkey = Some(HotkeyBinding {
-            ctrl: true,
-            alt: true,
-            shift: false,
-            win: false,
-            vk: 0x50, // Ctrl + Alt + P
-        });
-        cfg.toggle_highlight_hotkey = Some(HotkeyBinding {
-            ctrl: true,
-            alt: false,
-            shift: true,
-            win: false,
-            vk: 0x48, // Ctrl + Shift + H
-        });
+        let cfg = AppConfig {
+            fix_highlighted_only: true,
+            toggle_power_hotkey: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+                vk: 0x50, // Ctrl + Alt + P
+            }),
+            toggle_highlight_hotkey: Some(HotkeyBinding {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                vk: 0x48, // Ctrl + Shift + H
+            }),
+            ..Default::default()
+        };
 
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
@@ -691,8 +697,10 @@ mod tests {
         assert!(decoded_legacy.show_notifications);
 
         for enabled in [false, true] {
-            let mut cfg = AppConfig::default();
-            cfg.show_notifications = enabled;
+            let cfg = AppConfig {
+                show_notifications: enabled,
+                ..Default::default()
+            };
             let encoded = serde_json::to_string(&cfg).unwrap();
             let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded.show_notifications, enabled);
@@ -735,8 +743,10 @@ mod tests {
         assert_eq!(decoded_legacy.compute_mode, ComputeMode::Auto);
 
         for mode in [ComputeMode::Auto, ComputeMode::Cpu] {
-            let mut cfg = AppConfig::default();
-            cfg.compute_mode = mode;
+            let cfg = AppConfig {
+                compute_mode: mode,
+                ..Default::default()
+            };
             let encoded = serde_json::to_string(&cfg).unwrap();
             let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded.compute_mode, mode);
@@ -763,8 +773,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("settings.json");
 
-        let mut cfg = AppConfig::default();
-        cfg.compute_mode = ComputeMode::Cpu;
+        let cfg = AppConfig {
+            compute_mode: ComputeMode::Cpu,
+            ..Default::default()
+        };
         save_config_to_path(&path, &cfg).unwrap();
 
         let raw = fs::read_to_string(&path).unwrap();
@@ -803,9 +815,11 @@ mod tests {
         assert!(decoded_legacy.backup_dir.is_none());
         assert_eq!(decoded_legacy.backup_keep_count, DEFAULT_BACKUP_KEEP_COUNT);
 
-        let mut cfg = AppConfig::default();
-        cfg.backup_dir = Some("D:\\Backups".to_string());
-        cfg.backup_keep_count = 7;
+        let cfg = AppConfig {
+            backup_dir: Some("D:\\Backups".to_string()),
+            backup_keep_count: 7,
+            ..Default::default()
+        };
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.backup_dir.as_deref(), Some("D:\\Backups"));
@@ -822,19 +836,21 @@ mod tests {
         let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(decoded_legacy.ignore_words.is_empty());
 
-        let mut cfg = AppConfig::default();
-        cfg.ignore_words = vec![
-            IgnoreWordEntry {
-                word: "shadowfox".to_string(),
-                match_case: false,
-                ignore_word_boundary: false,
-            },
-            IgnoreWordEntry {
-                word: "corpa".to_string(),
-                match_case: true,
-                ignore_word_boundary: true,
-            },
-        ];
+        let cfg = AppConfig {
+            ignore_words: vec![
+                IgnoreWordEntry {
+                    word: "shadowfox".to_string(),
+                    match_case: false,
+                    ignore_word_boundary: false,
+                },
+                IgnoreWordEntry {
+                    word: "corpa".to_string(),
+                    match_case: true,
+                    ignore_word_boundary: true,
+                },
+            ],
+            ..Default::default()
+        };
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.ignore_words, cfg.ignore_words);
@@ -903,8 +919,10 @@ mod tests {
         let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(!decoded_legacy.fix_wrong_words);
 
-        let mut cfg = AppConfig::default();
-        cfg.fix_wrong_words = true;
+        let cfg = AppConfig {
+            fix_wrong_words: true,
+            ..Default::default()
+        };
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.fix_wrong_words);
@@ -972,9 +990,11 @@ mod tests {
             DiffPopupDismiss::Seconds(15),
             DiffPopupDismiss::Never,
         ] {
-            let mut cfg = AppConfig::default();
-            cfg.show_diff_popup = false;
-            cfg.diff_popup_dismiss = mode;
+            let cfg = AppConfig {
+                show_diff_popup: false,
+                diff_popup_dismiss: mode,
+                ..Default::default()
+            };
             let encoded = serde_json::to_string(&cfg).unwrap();
             let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
             assert!(!decoded.show_diff_popup);

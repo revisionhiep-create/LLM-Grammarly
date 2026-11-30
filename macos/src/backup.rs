@@ -209,7 +209,7 @@ pub fn parse_backup_sort_key(file_name: &str) -> Option<(String, u32)> {
     None
 }
 
-fn next_backup_path(backup_dir: &Path, src: &Path, stamp: &str) -> PathBuf {
+fn next_backup_path(backup_dir: &Path, src: &Path, stamp: &str) -> Result<PathBuf> {
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
@@ -233,15 +233,17 @@ fn next_backup_path(backup_dir: &Path, src: &Path, stamp: &str) -> PathBuf {
 
     let first = backup_dir.join(format_name(None));
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
     let mut seq = 1u32;
     loop {
         let cand = backup_dir.join(format_name(Some(seq)));
         if !cand.exists() {
-            return cand;
+            return Ok(cand);
         }
-        seq = seq.saturating_add(1);
+        seq = seq.checked_add(1).ok_or_else(|| {
+            anyhow!("Exhausted backup sequence numbers for {}", src.display())
+        })?;
     }
 }
 
@@ -259,7 +261,7 @@ fn create_backup_with_stamp(src: &Path, backup_dir: &Path, stamp: &str) -> Resul
         .with_context(|| format!("Failed to inspect source file {}", src.display()))?
         .len();
 
-    let dest = next_backup_path(backup_dir, src, stamp);
+    let dest = next_backup_path(backup_dir, src, stamp)?;
     let write_res = (|| -> Result<u64> {
         let mut out = OpenOptions::new()
             .write(true)
@@ -567,6 +569,250 @@ mod tests {
         assert!(check_file_not_locked(&target).is_err());
         drop(held);
         assert!(check_file_not_locked(&target).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_save_with_backup_happy_path_and_failure_isolation() {
+        let root = temp_dir("atomic_paths");
+        let backup_dir = root.join("Backups");
+        let target = root.join("essay.txt");
+        fs::write(&target, b"original version 1").unwrap();
+
+        let b1 = atomic_save_with_backup(
+            &target,
+            &backup_dir,
+            2,
+            |tmp| {
+                fs::write(tmp, b"updated version 2")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"updated version 2");
+        assert_eq!(fs::read(&b1).unwrap(), b"original version 1");
+        assert!(!root.join(".essay.txt.kbllm.tmp").exists());
+
+        let b2 = create_backup_with_stamp(&target, &backup_dir, "2099-01-01_000001").unwrap();
+        assert!(b2.exists());
+
+        let err_write = atomic_save_with_backup(
+            &target,
+            &backup_dir,
+            1,
+            |tmp| {
+                fs::write(tmp, b"partial")?;
+                bail!("disk write error");
+            },
+            |_tmp| Ok(()),
+        );
+        assert!(err_write.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"updated version 2");
+        assert!(!root.join(".essay.txt.kbllm.tmp").exists());
+        assert!(b1.exists() && b2.exists());
+
+        let err_empty = atomic_save_with_backup(
+            &target,
+            &backup_dir,
+            1,
+            |tmp| {
+                fs::write(tmp, b"")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        );
+        assert!(err_empty.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"updated version 2");
+        assert!(!root.join(".essay.txt.kbllm.tmp").exists());
+        assert!(b1.exists() && b2.exists());
+
+        let missing = root.join("does_not_exist.txt");
+        assert!(atomic_save_with_backup(
+            &missing,
+            &backup_dir,
+            1,
+            |tmp| {
+                fs::write(tmp, b"x")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_save_new_file_handles_success_and_rejects_empty_or_invalid() {
+        let root = temp_dir("new_file");
+        let dest = root.join("copy.txt");
+
+        assert!(atomic_save_new_file(
+            &dest,
+            |tmp| {
+                fs::write(tmp, b"")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .is_err());
+        assert!(!dest.exists());
+        assert!(!root.join(".copy.txt.kbllm.tmp").exists());
+
+        assert!(atomic_save_new_file(
+            &dest,
+            |tmp| {
+                fs::write(tmp, b"bad")?;
+                Ok(())
+            },
+            |_tmp| bail!("bad format"),
+        )
+        .is_err());
+        assert!(!dest.exists());
+        assert!(!root.join(".copy.txt.kbllm.tmp").exists());
+
+        atomic_save_new_file(
+            &dest,
+            |tmp| {
+                fs::write(tmp, b"clean copy")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"clean copy");
+        assert!(!root.join(".copy.txt.kbllm.tmp").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_backups_clamps_keep_zero_preserves_dirs_and_handles_edge_filenames() {
+        let root = temp_dir("prune_edge");
+        let backup_dir = root.join("Backups");
+        let nested_dir = backup_dir.join("2020-01-01_000000");
+        fs::create_dir_all(&nested_dir).unwrap();
+
+        let no_ext = root.join("README");
+        fs::write(&no_ext, b"readme").unwrap();
+        let multi_dot = root.join("archive.tar.txt");
+        fs::write(&multi_dot, b"archive").unwrap();
+        let unrelated = backup_dir.join("manual_backup.bak");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let b1 = create_backup_with_stamp(&no_ext, &backup_dir, "2026-11-21_090000").unwrap();
+        let b2 = create_backup_with_stamp(&no_ext, &backup_dir, "2026-11-21_090000").unwrap();
+        let b3 = create_backup_with_stamp(&multi_dot, &backup_dir, "2026-11-21_090001").unwrap();
+        let b4 = create_backup_with_stamp(&multi_dot, &backup_dir, "2026-11-21_090002").unwrap();
+
+        assert_eq!(b1.file_name().unwrap(), "README_2026-11-21_090000");
+        assert_eq!(b2.file_name().unwrap(), "README_2026-11-21_090000_1");
+        assert_eq!(
+            b3.file_name().unwrap(),
+            "archive.tar_2026-11-21_090001.txt"
+        );
+        assert_eq!(
+            b4.file_name().unwrap(),
+            "archive.tar_2026-11-21_090002.txt"
+        );
+
+        let deleted = prune_backups(&backup_dir, 0);
+        assert_eq!(deleted, 3);
+        assert!(!b1.exists());
+        assert!(!b2.exists());
+        assert!(!b3.exists());
+        assert!(b4.exists());
+        assert!(unrelated.exists());
+        assert!(nested_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_backup_dir_uses_writable_custom_and_falls_back_on_file_path() {
+        let root = temp_dir("resolve_dir");
+        let custom_dir = root.join("MyBackups");
+        let resolved = resolve_backup_dir(Some(custom_dir.to_str().unwrap()));
+        assert_eq!(resolved.path, custom_dir);
+        assert!(resolved.is_custom);
+        assert!(!resolved.used_fallback);
+
+        let blocking_file = root.join("not_a_dir");
+        fs::write(&blocking_file, b"file").unwrap();
+        let fallback = resolve_backup_dir(Some(blocking_file.to_str().unwrap()));
+        assert!(fallback.used_fallback);
+        assert!(!fallback.is_custom);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readonly_and_locked_files_abort_save_without_corruption() {
+        let root = temp_dir("readonly_lock");
+        let backup_dir = root.join("Backups");
+        let ro_target = root.join("readonly.txt");
+        fs::write(&ro_target, b"immutable content").unwrap();
+
+        let orig_perms = fs::metadata(&ro_target).unwrap().permissions();
+        let mut perms = orig_perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_target, perms).unwrap();
+
+        let lock_err = check_file_not_locked(&ro_target).unwrap_err();
+        assert!(lock_err.to_string().contains("read-only"));
+
+        let save_err = atomic_save_with_backup(
+            &ro_target,
+            &backup_dir,
+            5,
+            |tmp| {
+                fs::write(tmp, b"should not write")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        );
+        assert!(save_err.is_err());
+        assert_eq!(fs::read(&ro_target).unwrap(), b"immutable content");
+        assert!(!backup_dir.exists());
+        assert!(!root.join(".readonly.txt.kbllm.tmp").exists());
+
+        fs::set_permissions(&ro_target, orig_perms).unwrap();
+
+        let locked_target = root.join("locked.txt");
+        fs::write(&locked_target, b"locked content").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&locked_target)
+            .unwrap();
+        let rc = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0);
+
+        assert!(atomic_save_with_backup(
+            &locked_target,
+            &backup_dir,
+            5,
+            |tmp| {
+                fs::write(tmp, b"new")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .is_err());
+        assert!(atomic_save_new_file(
+            &locked_target,
+            |tmp| {
+                fs::write(tmp, b"new")?;
+                Ok(())
+            },
+            |_tmp| Ok(()),
+        )
+        .is_err());
+        drop(held);
+        assert_eq!(fs::read(&locked_target).unwrap(), b"locked content");
+        assert!(!root.join(".locked.txt.kbllm.tmp").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

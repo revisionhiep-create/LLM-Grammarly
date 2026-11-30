@@ -848,7 +848,7 @@ fn run_fix_pipeline(
                 return;
             }
 
-            if let Some(reason) = crate::llm::check_grammar_output_sanity(&captured, &fixed) {
+            if let Some(reason) = crate::llm::check_output_sanity(prompt_mode, &captured, &fixed) {
                 dismiss_selection_and_restore(
                     same_app,
                     fix_highlighted_only,

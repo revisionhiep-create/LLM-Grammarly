@@ -795,7 +795,7 @@ fn read_clipboard_text() -> Option<String> {
             return None;
         }
         let _unlock = GlobalLockGuard(hglobal);
-        if (ptr as usize) % std::mem::align_of::<u16>() != 0 {
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<u16>()) {
             return None;
         }
         let slice = std::slice::from_raw_parts(ptr, max_units);
@@ -966,7 +966,7 @@ fn run_fix_pipeline(
                 return;
             }
 
-            if let Some(reason) = crate::llm::check_grammar_output_sanity(&captured, &fixed) {
+            if let Some(reason) = crate::llm::check_output_sanity(prompt_mode, &captured, &fixed) {
                 dismiss_selection_and_restore(
                     same_window,
                     fix_highlighted_only,

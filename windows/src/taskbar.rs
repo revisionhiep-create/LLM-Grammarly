@@ -168,11 +168,13 @@ impl Drop for ThumbState {
 }
 
 fn build_thumb_buttons(is_on: bool, is_busy: bool) -> [THUMBBUTTON; 2] {
-    let mut toggle = THUMBBUTTON::default();
-    toggle.dwMask = THB_BITMAP | THB_TOOLTIP | THB_FLAGS;
-    toggle.iId = BTN_TOGGLE_ID;
-    toggle.iBitmap = if is_on { 1 } else { 0 };
-    toggle.dwFlags = if is_busy { THBF_DISABLED } else { THBF_ENABLED };
+    let mut toggle = THUMBBUTTON {
+        dwMask: THB_BITMAP | THB_TOOLTIP | THB_FLAGS,
+        iId: BTN_TOGGLE_ID,
+        iBitmap: if is_on { 1 } else { 0 },
+        dwFlags: if is_busy { THBF_DISABLED } else { THBF_ENABLED },
+        ..Default::default()
+    };
     let tip_text = if is_busy {
         "Working..."
     } else if is_on {
@@ -182,11 +184,13 @@ fn build_thumb_buttons(is_on: bool, is_busy: bool) -> [THUMBBUTTON; 2] {
     };
     fill_utf16(&mut toggle.szTip, tip_text);
 
-    let mut quit = THUMBBUTTON::default();
-    quit.dwMask = THB_BITMAP | THB_TOOLTIP | THB_FLAGS;
-    quit.iId = BTN_QUIT_ID;
-    quit.iBitmap = 2;
-    quit.dwFlags = THBF_ENABLED;
+    let mut quit = THUMBBUTTON {
+        dwMask: THB_BITMAP | THB_TOOLTIP | THB_FLAGS,
+        iId: BTN_QUIT_ID,
+        iBitmap: 2,
+        dwFlags: THBF_ENABLED,
+        ..Default::default()
+    };
     fill_utf16(&mut quit.szTip, "Quit LLM Grammarly");
 
     [toggle, quit]
@@ -247,9 +251,7 @@ unsafe fn ensure_tray_icon(hwnd: HWND, state_rc: &RefCell<ThumbState>, force_rea
     }
     fill_utf16(&mut nid.szTip, &tip);
 
-    let added = if !was_added || force_readd {
-        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
-    } else if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+    let added = if !was_added || force_readd || !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
         Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     } else {
         true
@@ -470,14 +472,7 @@ unsafe fn ensure_thumbbar(hwnd: HWND, state_rc: &RefCell<ThumbState>, force_read
 
     let buttons = build_thumb_buttons(is_on, is_busy);
     let mut next_buttons_added = buttons_added;
-    if !buttons_added {
-        if !himl.is_invalid() {
-            let _ = tbl.ThumbBarSetImageList(hwnd, himl);
-        }
-        if tbl.ThumbBarAddButtons(hwnd, &buttons).is_ok() {
-            next_buttons_added = true;
-        }
-    } else if tbl.ThumbBarUpdateButtons(hwnd, &buttons).is_err() {
+    if !buttons_added || tbl.ThumbBarUpdateButtons(hwnd, &buttons).is_err() {
         if !himl.is_invalid() {
             let _ = tbl.ThumbBarSetImageList(hwnd, himl);
         }

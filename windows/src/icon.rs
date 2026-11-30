@@ -101,7 +101,12 @@ pub fn rgba_to_hicon(rgba: &[u8], w: u32, h: u32) -> windows::core::Result<HICON
 
         // Copy RGBA -> BGRA into DIB memory.
         let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, expected_bytes);
-        for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst_px[0] = src_px[2]; // B
             dst_px[1] = src_px[1]; // G
             dst_px[2] = src_px[0]; // R

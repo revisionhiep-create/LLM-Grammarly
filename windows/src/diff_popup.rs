@@ -209,10 +209,12 @@ fn count_meaningful_hunks(ops: &[DiffOp]) -> usize {
     change_count
 }
 
+pub type ParagraphDiff = (usize, Vec<DiffOp>, usize);
+
 pub fn build_paragraph_diffs(
     original: &str,
     fixed: &str,
-) -> (Vec<(usize, Vec<DiffOp>, usize)>, usize, usize) {
+) -> (Vec<ParagraphDiff>, usize, usize) {
     let orig_lines = original.replace("\r\n", "\n").replace('\r', "\n");
     let fixed_lines = fixed.replace("\r\n", "\n").replace('\r', "\n");
     let orig_paras = split_nonempty_paragraphs(&orig_lines);
@@ -820,7 +822,7 @@ fn scale_px(dip: i32, dpi: i32) -> i32 {
 fn query_window_dpi(hwnd: HWND) -> i32 {
     unsafe {
         if let Ok(huser) = GetModuleHandleW(w!("user32.dll")) {
-            if let Some(proc) = GetProcAddress(huser, PCSTR(b"GetDpiForWindow\0".as_ptr())) {
+            if let Some(proc) = GetProcAddress(huser, PCSTR(c"GetDpiForWindow".as_ptr().cast::<u8>())) {
                 let func: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(proc);
                 let d = func(hwnd);
                 if (96..=384).contains(&d) {
@@ -835,7 +837,7 @@ fn query_window_dpi(hwnd: HWND) -> i32 {
 fn apply_rounded_corners(hwnd: HWND) {
     unsafe {
         if let Ok(hdwm) = LoadLibraryW(w!("dwmapi.dll")) {
-            if let Some(proc) = GetProcAddress(hdwm, PCSTR(b"DwmSetWindowAttribute\0".as_ptr())) {
+            if let Some(proc) = GetProcAddress(hdwm, PCSTR(c"DwmSetWindowAttribute".as_ptr().cast::<u8>())) {
                 let func: unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32 =
                     std::mem::transmute(proc);
                 let pref: u32 = 2; // DWMWCP_ROUND
@@ -1183,7 +1185,7 @@ unsafe fn monitor_work_area_for(source_hwnd: HWND, probe_rect: Option<RECT>) -> 
 fn rect_looks_plausible(rc: &RECT, bounds: Option<&RECT>) -> bool {
     let w = rc.right.saturating_sub(rc.left);
     let h = rc.bottom.saturating_sub(rc.top);
-    if h <= 0 || h > 280 || w < 0 || w > 1200 {
+    if h <= 0 || h > 280 || !(0..=1200).contains(&w) {
         return false;
     }
     if let Some(b) = bounds {
@@ -1278,8 +1280,7 @@ unsafe fn find_caret_via_uia_with(uia: &IUIAutomation, src_rect: Option<&RECT>) 
                     && h.is_finite()
                     && l.abs() < 100_000.0
                     && t.abs() < 100_000.0
-                    && w >= 0.0
-                    && w <= 1200.0
+                    && (0.0..=1200.0).contains(&w)
                     && h > 0.0
                     && h < 280.0
                 {

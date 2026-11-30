@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::backup::{atomic_save_new_file, atomic_save_with_backup};
 use crate::docx::{read_docx, validate_docx, write_patched_docx, DocxDocument};
-use crate::llm::{LlmHandle, PromptMode};
+use crate::llm::{check_output_sanity, LlmHandle, PromptMode, TextFixer};
 
 const TARGET_BATCH_WORDS: usize = 260;
 const MAX_BATCH_WORDS: usize = 350;
@@ -207,7 +207,7 @@ impl LoadedDocument {
             }
         }
         if self.had_crlf {
-            out.replace('\n', "\r\n")
+            out.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
             out
         }
@@ -259,6 +259,80 @@ impl LoadedDocument {
         for &idx in &batch.item_indices {
             if self.items[idx].has_change() {
                 self.items[idx].decision = ReviewDecision::Accepted;
+            }
+        }
+    }
+
+    pub fn build_work_items(
+        &self,
+        scope: ReviewScope,
+        current_batch: usize,
+    ) -> (Vec<(usize, usize, String)>, usize) {
+        let mut work_items: Vec<(usize, usize, String)> = Vec::new();
+        if self.batches.is_empty() {
+            return (work_items, 0);
+        }
+        let total_batches = match scope {
+            ReviewScope::OneBatch => {
+                let b_idx = current_batch.min(self.batches.len() - 1);
+                for &item_idx in &self.batches[b_idx].item_indices {
+                    work_items.push((0, item_idx, self.items[item_idx].original.clone()));
+                }
+                1
+            }
+            ReviewScope::WholeFile => {
+                for (b_idx, batch) in self.batches.iter().enumerate() {
+                    for &item_idx in &batch.item_indices {
+                        work_items.push((b_idx, item_idx, self.items[item_idx].original.clone()));
+                    }
+                }
+                self.batches.len()
+            }
+        };
+        (work_items, total_batches)
+    }
+
+    pub fn apply_review_result(
+        &mut self,
+        item_index: usize,
+        res: Result<String, String>,
+        prompt_mode: PromptMode,
+        auto_accept_unflagged: bool,
+    ) {
+        let Some(item) = self.items.get_mut(item_index) else {
+            return;
+        };
+        match res {
+            Ok(fixed) => {
+                let changed = fixed != item.original;
+                item.diff_ops = if changed {
+                    compute_word_diff(&item.original, &fixed)
+                } else {
+                    Vec::new()
+                };
+                let delta = if changed {
+                    length_deviation_pct(&item.original, &fixed)
+                } else {
+                    None
+                };
+                item.length_delta_pct = delta;
+                item.error = None;
+                let sanity_flagged =
+                    changed && check_output_sanity(prompt_mode, &item.original, &fixed).is_some();
+                item.decision =
+                    if changed && auto_accept_unflagged && delta.is_none() && !sanity_flagged {
+                        ReviewDecision::Accepted
+                    } else {
+                        ReviewDecision::Pending
+                    };
+                item.suggested = Some(fixed);
+            }
+            Err(err_msg) => {
+                item.error = Some(err_msg);
+                item.suggested = None;
+                item.diff_ops.clear();
+                item.length_delta_pct = None;
+                item.decision = ReviewDecision::Pending;
             }
         }
     }
@@ -748,16 +822,139 @@ pub enum DocWorkerEvent {
     },
 }
 
-struct BusyResetGuard {
+struct BusyResetGuard<N: Fn()> {
     flag: Arc<AtomicBool>,
-    ctx: egui::Context,
+    on_notify: N,
 }
 
-impl Drop for BusyResetGuard {
+impl<N: Fn()> Drop for BusyResetGuard<N> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Relaxed);
-        self.ctx.request_repaint();
+        (self.on_notify)();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_review_loop<F, N>(
+    fixer: &F,
+    work_items: Vec<(usize, usize, String)>,
+    total_batches: usize,
+    mode: PromptMode,
+    preserve_markdown: bool,
+    auto_accept_unflagged: bool,
+    cancel: Arc<AtomicBool>,
+    doc_review_busy: Arc<AtomicBool>,
+    event_tx: Sender<DocWorkerEvent>,
+    on_notify: N,
+) where
+    F: TextFixer + ?Sized,
+    N: Fn(),
+{
+    doc_review_busy.store(true, Ordering::Relaxed);
+    let guard = BusyResetGuard {
+        flag: doc_review_busy,
+        on_notify,
+    };
+    let total_items = work_items.len();
+    let mut cancelled = false;
+
+    for (done_idx, (batch_index, item_index, original)) in work_items.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        let _ = event_tx.send(DocWorkerEvent::Progress {
+            batch_index,
+            total_batches,
+            completed_items: done_idx,
+            total_items,
+        });
+        (guard.on_notify)();
+
+        let res = if original.trim().is_empty() {
+            Ok(original)
+        } else {
+            match fixer.fix_text_with_options(
+                original,
+                mode,
+                preserve_markdown,
+                Some(Arc::clone(&cancel)),
+            ) {
+                Ok((fixed, _ms)) => Ok(fixed),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if cancel.load(Ordering::Relaxed) || msg.contains("cancelled") {
+                        cancelled = true;
+                        break;
+                    }
+                    Err(msg)
+                }
+            }
+        };
+
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        let _ = event_tx.send(DocWorkerEvent::ItemDone {
+            item_index,
+            res,
+            auto_accept_unflagged,
+        });
+        let _ = event_tx.send(DocWorkerEvent::Progress {
+            batch_index,
+            total_batches,
+            completed_items: done_idx + 1,
+            total_items,
+        });
+        (guard.on_notify)();
+    }
+
+    let _ = event_tx.send(DocWorkerEvent::Finished { cancelled });
+    (guard.on_notify)();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_review_worker_with_fixer<F, N>(
+    fixer: Arc<F>,
+    work_items: Vec<(usize, usize, String)>,
+    total_batches: usize,
+    mode: PromptMode,
+    preserve_markdown: bool,
+    auto_accept_unflagged: bool,
+    cancel: Arc<AtomicBool>,
+    doc_review_busy: Arc<AtomicBool>,
+    event_tx: Sender<DocWorkerEvent>,
+    on_notify: N,
+) -> Result<JoinHandle<()>>
+where
+    F: TextFixer + ?Sized + 'static,
+    N: Fn() + Send + 'static,
+{
+    doc_review_busy.store(true, Ordering::Relaxed);
+    let busy_for_err = Arc::clone(&doc_review_busy);
+    thread::Builder::new()
+        .name("doc-review-worker".to_string())
+        .spawn(move || {
+            run_review_loop(
+                fixer.as_ref(),
+                work_items,
+                total_batches,
+                mode,
+                preserve_markdown,
+                auto_accept_unflagged,
+                cancel,
+                doc_review_busy,
+                event_tx,
+                on_notify,
+            );
+        })
+        .inspect_err(|_| {
+            busy_for_err.store(false, Ordering::Relaxed);
+        })
+        .context("Failed to spawn document review worker thread")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,78 +970,18 @@ pub fn spawn_review_worker(
     event_tx: Sender<DocWorkerEvent>,
     ctx: egui::Context,
 ) -> Result<JoinHandle<()>> {
-    doc_review_busy.store(true, Ordering::Relaxed);
-    let guard = BusyResetGuard {
-        flag: doc_review_busy,
-        ctx: ctx.clone(),
-    };
-
-    thread::Builder::new()
-        .name("doc-review-worker".to_string())
-        .spawn(move || {
-            let _guard = guard;
-            let total_items = work_items.len();
-            let mut cancelled = false;
-
-            for (done_idx, (batch_index, item_index, original)) in work_items.into_iter().enumerate()
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-
-                let _ = event_tx.send(DocWorkerEvent::Progress {
-                    batch_index,
-                    total_batches,
-                    completed_items: done_idx,
-                    total_items,
-                });
-                ctx.request_repaint();
-
-                let res = if original.trim().is_empty() {
-                    Ok(original)
-                } else {
-                    match llm.fix_text_with_options(
-                        original,
-                        mode,
-                        preserve_markdown,
-                        Some(Arc::clone(&cancel)),
-                    ) {
-                        Ok((fixed, _ms)) => Ok(fixed),
-                        Err(err) => {
-                            let msg = err.to_string();
-                            if cancel.load(Ordering::Relaxed) || msg.contains("cancelled") {
-                                cancelled = true;
-                                break;
-                            }
-                            Err(msg)
-                        }
-                    }
-                };
-
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-
-                let _ = event_tx.send(DocWorkerEvent::ItemDone {
-                    item_index,
-                    res,
-                    auto_accept_unflagged,
-                });
-                let _ = event_tx.send(DocWorkerEvent::Progress {
-                    batch_index,
-                    total_batches,
-                    completed_items: done_idx + 1,
-                    total_items,
-                });
-                ctx.request_repaint();
-            }
-
-            let _ = event_tx.send(DocWorkerEvent::Finished { cancelled });
-            ctx.request_repaint();
-        })
-        .context("Failed to spawn document review worker thread")
+    spawn_review_worker_with_fixer(
+        llm,
+        work_items,
+        total_batches,
+        mode,
+        preserve_markdown,
+        auto_accept_unflagged,
+        cancel,
+        doc_review_busy,
+        event_tx,
+        move || ctx.request_repaint(),
+    )
 }
 
 #[cfg(test)]
@@ -1021,5 +1158,574 @@ mod tests {
         let (_pieces, items) = parse_markdown_pieces(md);
         assert_eq!(items.len(), 2);
         assert!(items[1].original.contains("secnd paragraph"));
+    }
+
+    use std::io::Read;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{mpsc, Mutex};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    static DOC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_doc_dir(name: &str) -> PathBuf {
+        let seq = DOC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kbllm_doc_review_{name}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    type FixCallLog = Vec<(String, PromptMode, bool)>;
+    type MockFixHandler = Box<dyn Fn(&str, PromptMode, bool, &AtomicBool) -> Result<String> + Send + Sync>;
+
+    struct MockFixer {
+        calls: Mutex<FixCallLog>,
+        handler: MockFixHandler,
+    }
+
+    impl MockFixer {
+        fn new<F>(handler: F) -> Self
+        where
+            F: Fn(&str, PromptMode, bool, &AtomicBool) -> Result<String> + Send + Sync + 'static,
+        {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                handler: Box::new(handler),
+            }
+        }
+    }
+
+    impl TextFixer for MockFixer {
+        fn fix_text_with_options(
+            &self,
+            text: String,
+            mode: PromptMode,
+            preserve_markdown: bool,
+            cancel: Option<Arc<AtomicBool>>,
+        ) -> Result<(String, u128)> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((text.clone(), mode, preserve_markdown));
+            let dummy_cancel = AtomicBool::new(false);
+            let flag = cancel.as_deref().unwrap_or(&dummy_cancel);
+            let out = (self.handler)(&text, mode, preserve_markdown, flag)?;
+            Ok((out, 1))
+        }
+    }
+
+    fn make_words_item(id: usize, count: usize) -> ReviewItem {
+        let original = (0..count)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        ReviewItem {
+            id,
+            docx_key: None,
+            original,
+            suggested: None,
+            diff_ops: Vec::new(),
+            decision: ReviewDecision::Pending,
+            length_delta_pct: None,
+            error: None,
+        }
+    }
+
+    fn build_multipage_docx(path: &Path, para_count: usize, words_per_para: usize) {
+        let mut body = String::new();
+        for p in 0..para_count {
+            let words = (0..words_per_para)
+                .map(|w| format!("w{p}_{w}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if p == 1 {
+                body.push_str(&format!(
+                    "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Helo </w:t></w:r><w:r><w:t>{words}</w:t></w:r></w:p>"
+                ));
+            } else {
+                body.push_str(&format!("<w:p><w:r><w:t>Typo {words}</w:t></w:r></w:p>"));
+            }
+            if p == 4 || p == 9 {
+                body.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
+            }
+        }
+        body.push_str("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Tabel cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>");
+
+        let doc_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+            <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+            <w:body>{body}</w:body></w:document>"
+        );
+
+        let file = File::create(path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("[Content_Types].xml", opts).unwrap();
+        zw.write_all(b"<Types/>").unwrap();
+        zw.start_file("word/styles.xml", opts).unwrap();
+        zw.write_all(b"<w:styles>keep</w:styles>").unwrap();
+        zw.start_file("word/media/pic.png", opts).unwrap();
+        zw.write_all(&[0x89, b'P', b'N', b'G']).unwrap();
+        zw.start_file("word/document.xml", opts).unwrap();
+        zw.write_all(doc_xml.as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn txt_and_md_edge_cases_empty_invalid_utf8_crlf_and_pdf_rejection() {
+        let dir = temp_doc_dir("edge_docs");
+        let backup_dir = dir.join("Backups");
+
+        // Empty and whitespace-only .txt files.
+        let empty_txt = dir.join("empty.txt");
+        fs::write(&empty_txt, "").unwrap();
+        let doc_empty = LoadedDocument::load(empty_txt.clone()).unwrap();
+        assert!(doc_empty.items.is_empty());
+        assert!(doc_empty.batches.is_empty());
+        assert_eq!(doc_empty.render_text_output(), "");
+        assert!(save_document(&doc_empty, &backup_dir, 5).is_err());
+
+        let ws_txt = dir.join("ws.txt");
+        fs::write(&ws_txt, "   \r\n\t\r\n").unwrap();
+        let doc_ws = LoadedDocument::load(ws_txt).unwrap();
+        assert!(doc_ws.items.is_empty());
+        assert!(doc_ws.batches.is_empty());
+        assert_eq!(doc_ws.render_text_output(), "   \r\n\t\r\n");
+
+        // Invalid UTF-8 in .txt and .md fails cleanly.
+        let bad_txt = dir.join("bad.txt");
+        fs::write(&bad_txt, [0xFF, 0xFE, 0x00]).unwrap();
+        assert!(LoadedDocument::load(bad_txt).is_err());
+        let bad_md = dir.join("bad.md");
+        fs::write(&bad_md, [0x80, 0x81]).unwrap();
+        assert!(LoadedDocument::load(bad_md).is_err());
+
+        // Existing .pdf on disk is rejected cleanly; save_document_as to .pdf does not create file.
+        let pdf_path = dir.join("document.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n%EOF\n").unwrap();
+        let pdf_err = LoadedDocument::load(pdf_path.clone()).unwrap_err();
+        assert!(pdf_err.to_string().contains("Unsupported file type"));
+        assert!(DocFormat::from_path(Path::new("REPORT.PDF")).is_err());
+
+        // CRLF suggestion containing \r\n must not turn into \r\r\n.
+        let crlf_txt = dir.join("crlf.txt");
+        fs::write(&crlf_txt, "line1\r\nline2\r\n").unwrap();
+        let mut doc_crlf = LoadedDocument::load(crlf_txt).unwrap();
+        doc_crlf.items[0].suggested = Some("Line 1\r\nLine 2".to_string());
+        doc_crlf.items[0].decision = ReviewDecision::Accepted;
+        assert_eq!(doc_crlf.render_text_output(), "Line 1\r\nLine 2\r\n");
+        let pdf_out = dir.join("out.pdf");
+        assert!(save_document_as(&doc_crlf, &pdf_out).is_err());
+        assert!(!pdf_out.exists());
+
+        // Markdown edge cases: '...' frontmatter, ~~~ fence, unclosed fence at EOF, breaks, images, comments, lists.
+        let md_path = dir.join("complex.md");
+        let md_content = concat!(
+            "---\ntitle: Edge\n...\n\n",
+            "***\n\n",
+            "![alt](img.png)\n\n",
+            "<!-- comment -->\n\n",
+            "- first itm\n",
+            "2) second itm\n\n",
+            "~~~\ncode_typo()\n~~~\n\n",
+            "## Hedading\n\n",
+            "```rust\nunclosed_fence_at_eof()\n",
+        );
+        fs::write(&md_path, md_content).unwrap();
+        let mut doc_md = LoadedDocument::load(md_path).unwrap();
+        assert_eq!(doc_md.items.len(), 3);
+        assert_eq!(doc_md.items[0].original, "- first itm");
+        assert_eq!(doc_md.items[1].original, "2) second itm");
+        assert_eq!(doc_md.items[2].original, "## Hedading");
+        doc_md.items[0].suggested = Some("- first item".to_string());
+        doc_md.items[0].decision = ReviewDecision::Accepted;
+        doc_md.items[2].suggested = Some("## Heading".to_string());
+        doc_md.items[2].decision = ReviewDecision::Accepted;
+        let rendered_md = doc_md.render_text_output();
+        assert!(rendered_md.starts_with("---\ntitle: Edge\n...\n\n***\n\n![alt](img.png)\n\n<!-- comment -->\n\n"));
+        assert!(rendered_md.contains("- first item\n2) second itm\n\n~~~\ncode_typo()\n~~~\n\n## Heading\n\n```rust\nunclosed_fence_at_eof()\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_chunking_boundaries_preserve_order_and_work_items() {
+        assert!(build_batches(&[]).is_empty());
+
+        // 259 + 91 = 350 <= MAX_BATCH_WORDS (350) and 259 < TARGET_BATCH_WORDS (260) -> 1 batch.
+        let items_350 = vec![make_words_item(0, 259), make_words_item(1, 91)];
+        let b_350 = build_batches(&items_350);
+        assert_eq!(b_350.len(), 1);
+        assert_eq!(b_350[0].item_indices, vec![0, 1]);
+        assert_eq!(b_350[0].word_count, 350);
+
+        // 259 + 92 = 351 > 350 -> splits into 2 batches.
+        let items_351 = vec![make_words_item(0, 259), make_words_item(1, 92)];
+        let b_351 = build_batches(&items_351);
+        assert_eq!(b_351.len(), 2);
+        assert_eq!(b_351[0].item_indices, vec![0]);
+        assert_eq!(b_351[1].item_indices, vec![1]);
+
+        // 260 >= TARGET_BATCH_WORDS -> next item starts new batch even if total < 350.
+        let items_target = vec![make_words_item(0, 260), make_words_item(1, 1)];
+        let b_target = build_batches(&items_target);
+        assert_eq!(b_target.len(), 2);
+
+        // Single oversized paragraph (500 words) + trailing small item.
+        let items_big = vec![make_words_item(0, 500), make_words_item(1, 5)];
+        let b_big = build_batches(&items_big);
+        assert_eq!(b_big.len(), 2);
+        assert_eq!(b_big[0].word_count, 500);
+        assert_eq!(b_big[1].word_count, 5);
+
+        // build_work_items for OneBatch (including clamped index) vs WholeFile.
+        let doc = LoadedDocument {
+            path: PathBuf::from("b.txt"),
+            format: DocFormat::Txt,
+            pieces: Vec::new(),
+            docx: None,
+            items: items_351,
+            batches: b_351,
+            had_crlf: false,
+        };
+        let (one_items, one_total) = doc.build_work_items(ReviewScope::OneBatch, 99);
+        assert_eq!(one_total, 1);
+        assert_eq!(one_items.len(), 1);
+        assert_eq!(one_items[0].0, 0);
+        assert_eq!(one_items[0].1, 1);
+
+        let (all_items, all_total) = doc.build_work_items(ReviewScope::WholeFile, 0);
+        assert_eq!(all_total, 2);
+        assert_eq!(
+            all_items.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(),
+            vec![(0, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn mock_review_worker_tracks_progress_handles_cancel_panic_errors_and_prompt_routing() {
+        let dir = temp_doc_dir("worker_flow");
+        let md_path = dir.join("notes.md");
+        fs::write(&md_path, "First bad line.\n\nSecond bad line.\n\nThird bad line.\n").unwrap();
+        let mut doc = LoadedDocument::load(md_path).unwrap();
+
+        // 1. Happy path + progress sequence + PromptMode & preserve_markdown routing.
+        let fixer = Arc::new(MockFixer::new(|text, _mode, _md, _cancel| {
+            if text.contains("Second") {
+                bail!("LLM request timed out after 5.0s");
+            }
+            Ok(text.replace("bad", "good"))
+        }));
+        let (work, total_batches) = doc.build_work_items(ReviewScope::WholeFile, 0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let notify_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify_c = Arc::clone(&notify_count);
+
+        let handle = spawn_review_worker_with_fixer(
+            Arc::clone(&fixer),
+            work,
+            total_batches,
+            PromptMode::RewriteClarity,
+            true,
+            true,
+            Arc::clone(&cancel),
+            Arc::clone(&busy),
+            tx,
+            move || {
+                notify_c.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert!(!busy.load(Ordering::Relaxed));
+        assert!(notify_count.load(Ordering::Relaxed) > 0);
+
+        let calls = fixer.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls
+            .iter()
+            .all(|(_, m, md)| *m == PromptMode::RewriteClarity && *md));
+
+        let events: Vec<DocWorkerEvent> = rx.try_iter().collect();
+        let progress_steps: Vec<(usize, usize)> = events
+            .iter()
+            .filter_map(|e| match e {
+                DocWorkerEvent::Progress {
+                    completed_items,
+                    total_items,
+                    ..
+                } => Some((*completed_items, *total_items)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            progress_steps,
+            vec![(0, 3), (1, 3), (1, 3), (2, 3), (2, 3), (3, 3)]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(DocWorkerEvent::Finished { cancelled: false })
+        ));
+
+        for ev in events {
+            if let DocWorkerEvent::ItemDone {
+                item_index,
+                res,
+                auto_accept_unflagged,
+            } = ev
+            {
+                doc.apply_review_result(
+                    item_index,
+                    res,
+                    PromptMode::RewriteClarity,
+                    auto_accept_unflagged,
+                );
+            }
+        }
+        assert_eq!(doc.items[0].decision, ReviewDecision::Accepted);
+        assert_eq!(doc.items[0].suggested.as_deref(), Some("First good line."));
+        assert_eq!(doc.items[1].decision, ReviewDecision::Pending);
+        assert!(doc.items[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")));
+        assert_eq!(doc.items[2].decision, ReviewDecision::Accepted);
+
+        // 2. Mid-run cancellation stops subsequent items and clears busy flag.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_inner = Arc::clone(&cancel2);
+        let cancel_fixer = Arc::new(MockFixer::new(move |text, _, _, _| {
+            cancel2_inner.store(true, Ordering::Relaxed);
+            Ok(text.to_string())
+        }));
+        let (tx2, rx2) = mpsc::channel();
+        let (work2, tb2) = doc.build_work_items(ReviewScope::WholeFile, 0);
+        let h2 = spawn_review_worker_with_fixer(
+            Arc::clone(&cancel_fixer),
+            work2,
+            tb2,
+            PromptMode::GrammarAndWrongWords,
+            false,
+            false,
+            cancel2,
+            Arc::clone(&busy),
+            tx2,
+            || {},
+        )
+        .unwrap();
+        h2.join().unwrap();
+        assert!(!busy.load(Ordering::Relaxed));
+        assert_eq!(cancel_fixer.calls.lock().unwrap().len(), 1);
+        let ev2: Vec<DocWorkerEvent> = rx2.try_iter().collect();
+        assert!(matches!(
+            ev2.last(),
+            Some(DocWorkerEvent::Finished { cancelled: true })
+        ));
+
+        // 3. Panic inside fixer still resets doc_review_busy via BusyResetGuard.
+        let panic_fixer = Arc::new(MockFixer::new(|_, _, _, _| -> Result<String> {
+            panic!("simulated worker panic");
+        }));
+        let (tx3, _rx3) = mpsc::channel();
+        let (work3, tb3) = doc.build_work_items(ReviewScope::OneBatch, 0);
+        let h3 = spawn_review_worker_with_fixer(
+            panic_fixer,
+            work3,
+            tb3,
+            PromptMode::GrammarOnly,
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&busy),
+            tx3,
+            || {},
+        )
+        .unwrap();
+        assert!(h3.join().is_err());
+        assert!(!busy.load(Ordering::Relaxed));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_review_result_gates_sanity_and_length_flags_in_whole_file_mode() {
+        let (_pieces, items) = parse_txt_pieces(
+            "Please fix this sentence now.\n\nPlease read this sentence carefully before sending.\n\nPlease check this sentence carefully.\n\nShort original line here.\n",
+        );
+        let batches = build_batches(&items);
+        let mut doc = LoadedDocument {
+            path: PathBuf::from("g.txt"),
+            format: DocFormat::Txt,
+            pieces: Vec::new(),
+            docx: None,
+            items,
+            batches,
+            had_crlf: false,
+        };
+
+        // Clean edit -> auto-accepted.
+        doc.apply_review_result(0, Ok("Please fix this sentence now!".to_string()), PromptMode::GrammarOnly, true);
+        assert_eq!(doc.items[0].decision, ReviewDecision::Accepted);
+
+        // Assistant commentary with <=25% length delta -> must stay Pending (not auto-accepted).
+        doc.apply_review_result(
+            1,
+            Ok("Here is the corrected text: Please read carefully.".to_string()),
+            PromptMode::GrammarOnly,
+            true,
+        );
+        assert!(doc.items[1].length_delta_pct.is_none());
+        assert_eq!(doc.items[1].decision, ReviewDecision::Pending);
+
+        // Unclosed <think> tag with <=25% length delta -> must stay Pending.
+        doc.apply_review_result(
+            2,
+            Ok("<think>Check this sentence carefully.".to_string()),
+            PromptMode::GrammarOnly,
+            true,
+        );
+        assert!(doc.items[2].length_delta_pct.is_none());
+        assert_eq!(doc.items[2].decision, ReviewDecision::Pending);
+
+        // >25% length expansion -> flagged and kept Pending.
+        doc.apply_review_result(
+            3,
+            Ok("This short original line here has been expanded way past twenty five percent.".to_string()),
+            PromptMode::GrammarOnly,
+            true,
+        );
+        assert_eq!(doc.items[3].decision, ReviewDecision::Pending);
+        assert!(doc.items[3].length_delta_pct.is_some_and(|p| p > 25.0));
+        assert_eq!(doc.stats().3, 1);
+    }
+
+    #[test]
+    fn multipage_docx_and_txt_full_roundtrip_with_mock_fixer_and_backup() {
+        let dir = temp_doc_dir("full_roundtrip");
+        let backup_dir = dir.join("Backups");
+
+        // 1. Multi-batch TXT round-trip.
+        let txt_path = dir.join("story.txt");
+        let orig_txt = "First pargraph with typo.\r\n\r\nSecond pargraph stays rejected.\r\n";
+        fs::write(&txt_path, orig_txt).unwrap();
+        let mut txt_doc = LoadedDocument::load(txt_path.clone()).unwrap();
+        let txt_fixer = MockFixer::new(|s, _, _, _| Ok(s.replace("pargraph", "paragraph")));
+        let (txt_work, txt_tb) = txt_doc.build_work_items(ReviewScope::WholeFile, 0);
+        let (tx_t, rx_t) = mpsc::channel();
+        run_review_loop(
+            &txt_fixer,
+            txt_work,
+            txt_tb,
+            PromptMode::GrammarOnly,
+            false,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            tx_t,
+            || {},
+        );
+        for ev in rx_t.try_iter() {
+            if let DocWorkerEvent::ItemDone {
+                item_index,
+                res,
+                auto_accept_unflagged,
+            } = ev
+            {
+                txt_doc.apply_review_result(item_index, res, PromptMode::GrammarOnly, auto_accept_unflagged);
+            }
+        }
+        txt_doc.items[1].decision = ReviewDecision::Rejected;
+        let txt_backup = save_document(&txt_doc, &backup_dir, 10).unwrap();
+        assert_eq!(fs::read_to_string(&txt_backup).unwrap(), orig_txt);
+        assert_eq!(
+            fs::read_to_string(&txt_path).unwrap(),
+            "First paragraph with typo.\r\n\r\nSecond pargraph stays rejected.\r\n"
+        );
+
+        // 2. Multi-page / multi-batch DOCX round-trip (12 paragraphs * 65 words = 780 words -> 3 batches + table cell).
+        let docx_path = dir.join("multi.docx");
+        build_multipage_docx(&docx_path, 12, 65);
+        let orig_docx_bytes = fs::read(&docx_path).unwrap();
+
+        let mut docx_doc = LoadedDocument::load(docx_path.clone()).unwrap();
+        assert!(docx_doc.batches.len() >= 3);
+        assert_eq!(docx_doc.items.len(), 13);
+
+        let docx_fixer = Arc::new(MockFixer::new(|s, _, _, _| {
+            Ok(s.replace("Typo ", "Fixed ")
+                .replace("Helo ", "Hello ")
+                .replace("Tabel", "Table"))
+        }));
+        let (docx_work, docx_tb) = docx_doc.build_work_items(ReviewScope::WholeFile, 0);
+        let (tx_d, rx_d) = mpsc::channel();
+        let h_d = spawn_review_worker_with_fixer(
+            Arc::clone(&docx_fixer),
+            docx_work,
+            docx_tb,
+            PromptMode::GrammarOnly,
+            false,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            tx_d,
+            || {},
+        )
+        .unwrap();
+        h_d.join().unwrap();
+        assert!(docx_fixer
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, m, md)| *m == PromptMode::GrammarOnly && !*md));
+
+        for ev in rx_d.try_iter() {
+            if let DocWorkerEvent::ItemDone {
+                item_index,
+                res,
+                auto_accept_unflagged,
+            } = ev
+            {
+                docx_doc.apply_review_result(item_index, res, PromptMode::GrammarOnly, auto_accept_unflagged);
+            }
+        }
+
+        let docx_backup = save_document(&docx_doc, &backup_dir, 10).unwrap();
+        assert_eq!(fs::read(&docx_backup).unwrap(), orig_docx_bytes);
+        validate_docx(&docx_path).unwrap();
+
+        let reloaded = LoadedDocument::load(docx_path.clone()).unwrap();
+        assert!(reloaded.items[0].original.starts_with("Fixed "));
+        assert!(reloaded.items[1].original.starts_with("Hello "));
+        assert_eq!(reloaded.items[12].original, "Table cell");
+
+        let mut archive = ZipArchive::new(File::open(&docx_path).unwrap()).unwrap();
+        let mut xml_str = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml_str)
+            .unwrap();
+        assert!(xml_str.contains(r#"<w:br w:type="page"/>"#));
+        assert!(xml_str.contains("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Hello </w:t>"));
+        assert!(archive.by_name("word/styles.xml").is_ok());
+        assert!(archive.by_name("word/media/pic.png").is_ok());
+
+        // 3. Read-only DOCX save_document must fail cleanly without corrupting file.
+        let orig_perms = fs::metadata(&docx_path).unwrap().permissions();
+        let mut perms = orig_perms.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&docx_path, perms).unwrap();
+        assert!(save_document(&reloaded, &backup_dir, 10).is_err());
+        fs::set_permissions(&docx_path, orig_perms).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

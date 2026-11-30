@@ -870,7 +870,7 @@ pub fn controller_loop(
                         if let Some(sh) = shell.as_ref() {
                             sh.notify(
                                 "LLM Grammarly — Kept Original",
-                                &format!("Skipped unexpected model output ({reason})"),
+                                format!("Skipped unexpected model output ({reason})"),
                                 true,
                             );
                         }

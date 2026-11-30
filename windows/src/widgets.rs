@@ -454,9 +454,7 @@ pub fn segmented_tabs(
                 theme.bg_callout_hover,
             );
         }
-        let text_col = if is_active {
-            theme.text_primary
-        } else if resp.hovered() {
+        let text_col = if is_active || resp.hovered() {
             theme.text_primary
         } else {
             theme.text_muted

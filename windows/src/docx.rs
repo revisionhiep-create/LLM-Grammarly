@@ -126,10 +126,14 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
     let mut current_rpr: Vec<u8> = Vec::new();
     let mut active_t_index: Option<usize> = None;
     let mut active_t_buf = String::new();
+    let mut open_elements = 0usize;
+    let mut saw_root_element = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                open_elements += 1;
+                saw_root_element = true;
                 let name = e.name();
                 let name_bytes = name.as_ref();
 
@@ -208,6 +212,7 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                 }
             }
             Ok(Event::Empty(e)) => {
+                saw_root_element = true;
                 let name = e.name();
                 let name_bytes = name.as_ref();
 
@@ -278,7 +283,17 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     active_t_buf.push_str(&decoded);
                 }
             }
+            Ok(Event::CData(e)) => {
+                if rpr_depth == 0 && active_t_index.is_some() {
+                    let text = std::str::from_utf8(e.as_ref())
+                        .map_err(|err| anyhow!("Failed to decode XML CDATA in DOCX: {err}"))?;
+                    active_t_buf.push_str(text);
+                }
+            }
             Ok(Event::End(e)) => {
+                open_elements = open_elements
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow!("Malformed word/document.xml: unexpected closing tag"))?;
                 let name = e.name();
                 let name_bytes = name.as_ref();
 
@@ -328,7 +343,15 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocxDocument> {
                     }
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_root_element {
+                    bail!("word/document.xml is empty or has no XML root element");
+                }
+                if open_elements != 0 {
+                    bail!("word/document.xml has unclosed XML tags (truncated)");
+                }
+                break;
+            }
             Err(err) => bail!("Failed to parse word/document.xml: {err}"),
             _ => {}
         }
@@ -401,7 +424,7 @@ fn compute_run_texts(seg: &DocxSegment, new_text: &str) -> Vec<(usize, String)> 
             DiffOp::Insert(ins) => {
                 let target = last_del_run.take().unwrap_or_else(|| {
                     if orig_cursor == 0 {
-                        0
+                        owner_run_at(&seg.runs, 0)
                     } else {
                         owner_run_at(&seg.runs, orig_cursor - 1)
                     }
@@ -465,10 +488,14 @@ pub fn patch_document_xml(
     let mut next_para_index = 0usize;
     let mut para_stack: Vec<(usize, usize)> = Vec::new();
     let mut skipping_t_contents = false;
+    let mut open_elements = 0usize;
+    let mut saw_root_element = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                open_elements += 1;
+                saw_root_element = true;
                 let name_bytes = e.name().as_ref().to_vec();
                 if is_w_tag(&name_bytes, b"p") {
                     let idx = next_para_index;
@@ -502,6 +529,7 @@ pub fn patch_document_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                saw_root_element = true;
                 let name_bytes = e.name().as_ref().to_vec();
                 if is_w_tag(&name_bytes, b"t") {
                     let replacement = if let Some((para_idx, next_t)) = para_stack.last_mut() {
@@ -529,6 +557,9 @@ pub fn patch_document_xml(
                 }
             }
             Ok(Event::End(e)) => {
+                open_elements = open_elements.checked_sub(1).ok_or_else(|| {
+                    anyhow!("Malformed word/document.xml while patching: unexpected closing tag")
+                })?;
                 let name_bytes = e.name().as_ref().to_vec();
                 if is_w_tag(&name_bytes, b"t") && skipping_t_contents {
                     skipping_t_contents = false;
@@ -560,7 +591,15 @@ pub fn patch_document_xml(
             Ok(Event::Decl(e)) => writer.write_event(Event::Decl(e))?,
             Ok(Event::PI(e)) => writer.write_event(Event::PI(e))?,
             Ok(Event::DocType(e)) => writer.write_event(Event::DocType(e))?,
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_root_element {
+                    bail!("word/document.xml is empty or has no XML root element");
+                }
+                if open_elements != 0 {
+                    bail!("word/document.xml has unclosed XML tags (truncated)");
+                }
+                break;
+            }
             Err(err) => bail!("Failed while patching word/document.xml: {err}"),
         }
         buf.clear();
@@ -630,9 +669,31 @@ pub fn validate_docx(path: &Path) -> Result<()> {
     let mut reader = Reader::from_reader(xml.as_slice());
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
+    let mut open_elements = 0usize;
+    let mut saw_root_element = false;
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Eof) => break,
+            Ok(Event::Start(_)) => {
+                open_elements += 1;
+                saw_root_element = true;
+            }
+            Ok(Event::Empty(_)) => {
+                saw_root_element = true;
+            }
+            Ok(Event::End(_)) => {
+                open_elements = open_elements.checked_sub(1).ok_or_else(|| {
+                    anyhow!("Validated word/document.xml has unexpected closing tag")
+                })?;
+            }
+            Ok(Event::Eof) => {
+                if !saw_root_element {
+                    bail!("Validated word/document.xml is empty or has no XML root element");
+                }
+                if open_elements != 0 {
+                    bail!("Validated word/document.xml has unclosed XML tags (truncated)");
+                }
+                break;
+            }
             Ok(_) => {}
             Err(err) => bail!("Validated word/document.xml is malformed XML: {err}"),
         }
@@ -841,5 +902,178 @@ mod tests {
         assert!(patched_str.contains("<w:hyperlink><w:r><w:t xml:space=\"preserve\">First </w:t></w:r></w:hyperlink><w:hyperlink><w:r><w:t xml:space=\"preserve\">second</w:t></w:r></w:hyperlink>"));
         assert!(patched_str.contains("<w:commentRangeStart w:id=\"1\"/><w:r><w:t xml:space=\"preserve\">world</w:t></w:r><w:commentRangeEnd w:id=\"1\"/>"));
         assert!(patched_str.contains("<w:sym w:font=\"Symbol\" w:char=\"F0B1\"/></w:r><w:r><w:t xml:space=\"preserve\"> 5 percent.</w:t></w:r>"));
+    }
+
+    #[test]
+    fn docx_handles_empty_whitespace_and_rejects_malformed_or_truncated_inputs() {
+        let seq = DOCX_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kbllm_docx_malformed_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let empty_body_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>   </w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let empty_doc = parse_document_xml(empty_body_xml).unwrap();
+        assert!(empty_doc.segments.is_empty());
+
+        let empty_docx = dir.join("empty_body.docx");
+        {
+            let mut zw = ZipWriter::new(File::create(&empty_docx).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(empty_body_xml).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(read_docx(&empty_docx).unwrap().segments.is_empty());
+        assert!(validate_docx(&empty_docx).is_ok());
+
+        // Non-ZIP garbage file.
+        let garbage = dir.join("garbage.docx");
+        fs::write(&garbage, b"not a zip archive at all").unwrap();
+        assert!(read_docx(&garbage).is_err());
+        assert!(validate_docx(&garbage).is_err());
+
+        // Valid ZIP missing word/document.xml.
+        let missing_xml = dir.join("missing_doc.docx");
+        {
+            let mut zw = ZipWriter::new(File::create(&missing_xml).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(b"<Types/>").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(read_docx(&missing_xml).is_err());
+        assert!(validate_docx(&missing_xml).is_err());
+
+        // Empty and whitespace-only word/document.xml.
+        assert!(parse_document_xml(b"").is_err());
+        assert!(parse_document_xml(b"   \n\t  ").is_err());
+
+        // Truncated / unclosed XML tags.
+        let truncated_xml = br#"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello"#;
+        assert!(parse_document_xml(truncated_xml).is_err());
+
+        let truncated_docx = dir.join("truncated.docx");
+        {
+            let mut zw = ZipWriter::new(File::create(&truncated_docx).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(truncated_xml).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(read_docx(&truncated_docx).is_err());
+        assert!(validate_docx(&truncated_docx).is_err());
+
+        // Patching truncated XML must fail rather than emit broken XML.
+        let valid_doc = parse_document_xml(
+            br#"<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let mut repl = HashMap::new();
+        repl.insert((0, 0), "Hello!".to_string());
+        assert!(patch_document_xml(truncated_xml, &valid_doc, &repl).is_err());
+
+        // Mismatched tags.
+        let mismatched = br#"<w:document><w:body><w:p><w:r><w:t>Hi</w:t></w:p></w:r></w:body></w:document>"#;
+        assert!(parse_document_xml(mismatched).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_roundtrips_xml_entities_cdata_and_leading_empty_runs() {
+        let seq = DOCX_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kbllm_docx_entities_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t/></w:r>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>helo &amp; &lt;tag&gt;</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t><![CDATA[Raw & wrd]]></w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let src = dir.join("entities.docx");
+        let dst = dir.join("entities_out.docx");
+        {
+            let mut zw = ZipWriter::new(File::create(&src).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(xml).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let doc = read_docx(&src).unwrap();
+        assert_eq!(doc.segments.len(), 2);
+        assert_eq!(doc.segments[0].text, "helo & <tag>");
+        assert_eq!(doc.segments[1].text, "Raw & wrd");
+
+        let mut replacements = HashMap::new();
+        replacements.insert((0, 0), "Hello & <tag>".to_string());
+        replacements.insert((1, 0), "Raw & word".to_string());
+
+        write_patched_docx(&src, &dst, &doc, &replacements).unwrap();
+        validate_docx(&dst).unwrap();
+
+        let reread = read_docx(&dst).unwrap();
+        assert_eq!(reread.segments[0].text, "Hello & <tag>");
+        assert_eq!(reread.segments[1].text, "Raw & word");
+
+        let mut archive = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
+        let mut patched_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut patched_xml)
+            .unwrap();
+        // Leading empty <w:t/> must remain empty; bold run owns the replacement.
+        assert!(patched_xml.contains("<w:r><w:t/></w:r>"));
+        assert!(patched_xml.contains("<w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Hello &amp; &lt;tag&gt;</w:t>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docx_preserves_page_breaks_across_multipage_document() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Page one typos.</w:t></w:r></w:p>
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p><w:r><w:t>Page two typos.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+        let doc = parse_document_xml(xml).unwrap();
+        assert_eq!(doc.segments.len(), 2);
+        assert_eq!(doc.segments[0].text, "Page one typos.");
+        assert_eq!(doc.segments[1].text, "Page two typos.");
+
+        let mut replacements = HashMap::new();
+        replacements.insert((doc.segments[0].para_index, doc.segments[0].seg_index), "Page one fixed.".to_string());
+        replacements.insert((doc.segments[1].para_index, doc.segments[1].seg_index), "Page two fixed.".to_string());
+
+        let patched = patch_document_xml(xml, &doc, &replacements).unwrap();
+        let patched_str = String::from_utf8(patched).unwrap();
+        assert!(patched_str.contains(r#"<w:br w:type="page"/>"#));
+        assert!(patched_str.contains("Page one fixed."));
+        assert!(patched_str.contains("Page two fixed."));
     }
 }
