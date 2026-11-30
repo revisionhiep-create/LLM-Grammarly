@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::config::DiffPopupDismiss;
 use crate::doc_review::{compute_word_diff, DiffOp};
 
 const MAX_SNIPPET_CHARS: usize = 280;
@@ -257,6 +258,7 @@ pub fn build_compact_diff_runs(original: &str, fixed: &str) -> CompactDiff {
 struct ShowRequest {
     original: String,
     diff: CompactDiff,
+    auto_dismiss_ms: Option<u64>,
     dark_mode: bool,
     source_hwnd: isize,
 }
@@ -293,7 +295,14 @@ impl DiffPopupHandle {
         }
     }
 
-    pub fn show(&self, original: String, fixed: String, dark_mode: bool, source_window: isize) {
+    pub fn show(
+        &self,
+        original: String,
+        fixed: String,
+        dark_mode: bool,
+        source_window: isize,
+        dismiss_mode: DiffPopupDismiss,
+    ) {
         if self.hwnd_raw == 0 {
             return;
         }
@@ -301,10 +310,12 @@ impl DiffPopupHandle {
         if diff.change_count == 0 || diff.segments.is_empty() {
             return;
         }
+        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
         if let Ok(mut guard) = self.pending_show.lock() {
             *guard = Some(ShowRequest {
                 original,
                 diff,
+                auto_dismiss_ms,
                 dark_mode,
                 source_hwnd: source_window,
             });
@@ -439,7 +450,7 @@ struct PopupState {
     source_hwnd: HWND,
     shown_at: Instant,
     last_tick: Instant,
-    remaining_ms: u64,
+    remaining_ms: Option<u64>,
     was_hovered: bool,
     copied_until: Option<Instant>,
     raw_input_active: bool,
@@ -468,7 +479,7 @@ impl PopupState {
             source_hwnd: HWND::default(),
             shown_at: now,
             last_tick: now,
-            remaining_ms: 0,
+            remaining_ms: None,
             was_hovered: false,
             copied_until: None,
             raw_input_active: false,
@@ -966,6 +977,7 @@ unsafe fn hide_popup(hwnd: HWND, state: &mut PopupState) {
         state.visible = false;
     }
     state.original_text.clear();
+    state.remaining_ms = None;
     state.copied_until = None;
 }
 
@@ -978,7 +990,7 @@ unsafe fn show_popup(hwnd: HWND, state: &mut PopupState, req: ShowRequest) {
     } else {
         GetForegroundWindow()
     };
-    state.remaining_ms = state.diff.duration_ms;
+    state.remaining_ms = req.auto_dismiss_ms;
     state.was_hovered = false;
     state.copied_until = None;
 
@@ -1350,22 +1362,26 @@ unsafe extern "system" fn popup_wnd_proc(
                     return LRESULT(0);
                 }
 
-                let mut pt = POINT::default();
-                let mut rc = RECT::default();
-                let hovered = GetCursorPos(&mut pt).is_ok()
-                    && GetWindowRect(hwnd, &mut rc).is_ok()
-                    && PtInRect(&rc, pt).as_bool();
+                if let Some(rem) = state.remaining_ms {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    let hovered = GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(hwnd, &mut rc).is_ok()
+                        && PtInRect(&rc, pt).as_bool();
 
-                if hovered {
-                    state.was_hovered = true;
-                } else {
-                    if state.was_hovered {
-                        state.was_hovered = false;
-                        state.remaining_ms = state.remaining_ms.max(1200);
-                    }
-                    state.remaining_ms = state.remaining_ms.saturating_sub(dt_ms);
-                    if state.remaining_ms == 0 {
-                        hide_popup(hwnd, state);
+                    if hovered {
+                        state.was_hovered = true;
+                    } else {
+                        let mut next_rem = rem;
+                        if state.was_hovered {
+                            state.was_hovered = false;
+                            next_rem = next_rem.max(1200);
+                        }
+                        next_rem = next_rem.saturating_sub(dt_ms);
+                        state.remaining_ms = Some(next_rem);
+                        if next_rem == 0 {
+                            hide_popup(hwnd, state);
+                        }
                     }
                 }
                 return LRESULT(0);

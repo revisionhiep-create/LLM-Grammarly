@@ -1,13 +1,13 @@
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::config::{
     local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
-    HotkeyBinding,
+    DiffPopupDismiss, HotkeyBinding,
 };
 use crate::diff_popup::DiffPopupHandle;
 use crate::downloader::{download_model, DownloadProgress};
@@ -143,6 +143,7 @@ pub fn controller_loop(
     shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
     shared_show_diff_popup: Arc<AtomicBool>,
+    shared_diff_popup_dismiss: Arc<AtomicU32>,
     shared_dark_mode: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     mut llm: Arc<LlmHandle>,
@@ -746,11 +747,15 @@ pub fn controller_loop(
                     }
                     if changed && shared_show_diff_popup.load(Ordering::Relaxed) {
                         if let (Some(orig), Some(fix)) = (original, fixed) {
+                            let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
+                                shared_diff_popup_dismiss.load(Ordering::Relaxed),
+                            );
                             diff_popup.show(
                                 orig,
                                 fix,
                                 shared_dark_mode.load(Ordering::Relaxed),
                                 source_window,
+                                dismiss_mode,
                             );
                         }
                     }

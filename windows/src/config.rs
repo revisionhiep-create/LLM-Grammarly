@@ -222,6 +222,63 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffPopupDismiss {
+    #[default]
+    Auto,
+    Seconds(u32),
+    Never,
+}
+
+pub const DIFF_POPUP_DISMISS_OPTIONS: &[DiffPopupDismiss] = &[
+    DiffPopupDismiss::Auto,
+    DiffPopupDismiss::Seconds(3),
+    DiffPopupDismiss::Seconds(5),
+    DiffPopupDismiss::Seconds(8),
+    DiffPopupDismiss::Seconds(10),
+    DiffPopupDismiss::Seconds(12),
+    DiffPopupDismiss::Seconds(15),
+    DiffPopupDismiss::Seconds(20),
+    DiffPopupDismiss::Seconds(30),
+    DiffPopupDismiss::Seconds(60),
+    DiffPopupDismiss::Never,
+];
+
+impl DiffPopupDismiss {
+    pub fn label(self) -> String {
+        match self {
+            Self::Auto => "Auto (4–8s)".to_string(),
+            Self::Seconds(secs) => format!("{}s", secs.clamp(1, 300)),
+            Self::Never => "Never".to_string(),
+        }
+    }
+
+    pub fn resolve_duration_ms(self, adaptive_ms: u64) -> Option<u64> {
+        match self {
+            Self::Auto => Some(adaptive_ms),
+            Self::Seconds(secs) => Some((secs.clamp(1, 300) as u64) * 1000),
+            Self::Never => None,
+        }
+    }
+
+    pub fn encode_u32(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Seconds(secs) => secs.clamp(1, 300),
+            Self::Never => u32::MAX,
+        }
+    }
+
+    pub fn from_encoded_u32(raw: u32) -> Self {
+        match raw {
+            0 => Self::Auto,
+            u32::MAX => Self::Never,
+            secs => Self::Seconds(secs.clamp(1, 300)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -237,6 +294,8 @@ pub struct AppConfig {
     pub show_notifications: bool,
     #[serde(default = "default_true")]
     pub show_diff_popup: bool,
+    #[serde(default)]
+    pub diff_popup_dismiss: DiffPopupDismiss,
     pub dark_mode: bool,
     pub window: Option<WindowState>,
     pub backup_dir: Option<String>,
@@ -258,6 +317,7 @@ impl Default for AppConfig {
             minimize_to_tray_on_close: false,
             show_notifications: true,
             show_diff_popup: true,
+            diff_popup_dismiss: DiffPopupDismiss::Auto,
             dark_mode: true,
             window: None,
             backup_dir: None,
@@ -888,16 +948,58 @@ mod tests {
     fn diff_popup_defaults_true_and_roundtrips() {
         let def = AppConfig::default();
         assert!(def.show_diff_popup);
+        assert_eq!(def.diff_popup_dismiss, DiffPopupDismiss::Auto);
 
         let legacy_json =
             r#"{"model_url":"https://huggingface.co/a/b/resolve/main/m.gguf"}"#;
         let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert!(decoded_legacy.show_diff_popup);
+        assert_eq!(decoded_legacy.diff_popup_dismiss, DiffPopupDismiss::Auto);
 
-        let mut cfg = AppConfig::default();
-        cfg.show_diff_popup = false;
-        let encoded = serde_json::to_string(&cfg).unwrap();
-        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
-        assert!(!decoded.show_diff_popup);
+        for mode in [
+            DiffPopupDismiss::Auto,
+            DiffPopupDismiss::Seconds(15),
+            DiffPopupDismiss::Never,
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.show_diff_popup = false;
+            cfg.diff_popup_dismiss = mode;
+            let encoded = serde_json::to_string(&cfg).unwrap();
+            let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+            assert!(!decoded.show_diff_popup);
+            assert_eq!(decoded.diff_popup_dismiss, mode);
+        }
+
+        assert_eq!(
+            DiffPopupDismiss::from_encoded_u32(DiffPopupDismiss::Auto.encode_u32()),
+            DiffPopupDismiss::Auto
+        );
+        assert_eq!(
+            DiffPopupDismiss::from_encoded_u32(DiffPopupDismiss::Seconds(10).encode_u32()),
+            DiffPopupDismiss::Seconds(10)
+        );
+        assert_eq!(
+            DiffPopupDismiss::from_encoded_u32(DiffPopupDismiss::Seconds(0).encode_u32()),
+            DiffPopupDismiss::Seconds(1)
+        );
+        assert_eq!(
+            DiffPopupDismiss::from_encoded_u32(DiffPopupDismiss::Seconds(999).encode_u32()),
+            DiffPopupDismiss::Seconds(300)
+        );
+        assert_eq!(
+            DiffPopupDismiss::from_encoded_u32(DiffPopupDismiss::Never.encode_u32()),
+            DiffPopupDismiss::Never
+        );
+
+        assert_eq!(DiffPopupDismiss::Auto.resolve_duration_ms(4600), Some(4600));
+        assert_eq!(
+            DiffPopupDismiss::Seconds(15).resolve_duration_ms(4600),
+            Some(15000)
+        );
+        assert_eq!(
+            DiffPopupDismiss::Seconds(0).resolve_duration_ms(4600),
+            Some(1000)
+        );
+        assert_eq!(DiffPopupDismiss::Never.resolve_duration_ms(4600), None);
     }
 }

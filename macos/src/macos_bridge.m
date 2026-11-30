@@ -3,6 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@ static EventHotKeyRef g_hotkey_refs[4] = {NULL, NULL, NULL, NULL};
 static EventHotKeyRef g_diff_esc_hotkey_ref = NULL;
 
 void macos_diff_popup_dismiss(void);
+static void dismiss_diff_popup_on_main(void);
 
 @interface LlmGrammarlyTrayTarget : NSObject
 - (void)onShow:(id)sender;
@@ -1028,6 +1030,7 @@ static NSButton *g_diff_copy_btn = nil;
 static NSColor *g_diff_btn_fg = nil;
 static NSFont *g_diff_btn_font = nil;
 static uint64_t g_diff_remaining_ms = 0;
+static bool g_diff_has_timer = false;
 static CFTimeInterval g_diff_shown_at = 0.0;
 static CFTimeInterval g_diff_last_tick = 0.0;
 static CFTimeInterval g_diff_copied_until = 0.0;
@@ -1062,6 +1065,8 @@ static void dismiss_diff_popup_on_main(void) {
         [g_diff_panel orderOut:nil];
     }
     g_diff_copied_until = 0.0;
+    g_diff_has_timer = false;
+    g_diff_remaining_ms = 0;
     g_diff_copy_btn = nil;
     g_diff_original = nil;
     g_diff_btn_fg = nil;
@@ -1094,20 +1099,22 @@ static void dismiss_diff_popup_on_main(void) {
         }
     }
 
-    NSPoint mouse = [NSEvent mouseLocation];
-    bool hovered = NSPointInRect(mouse, [g_diff_panel frame]);
-    if (hovered) {
-        g_diff_was_hovered = true;
-    } else {
-        if (g_diff_was_hovered) {
-            g_diff_was_hovered = false;
-            if (g_diff_remaining_ms < 1200) {
-                g_diff_remaining_ms = 1200;
+    if (g_diff_has_timer) {
+        NSPoint mouse = [NSEvent mouseLocation];
+        bool hovered = NSPointInRect(mouse, [g_diff_panel frame]);
+        if (hovered) {
+            g_diff_was_hovered = true;
+        } else {
+            if (g_diff_was_hovered) {
+                g_diff_was_hovered = false;
+                if (g_diff_remaining_ms < 1200) {
+                    g_diff_remaining_ms = 1200;
+                }
             }
-        }
-        g_diff_remaining_ms = (g_diff_remaining_ms > dt_ms) ? (g_diff_remaining_ms - dt_ms) : 0;
-        if (g_diff_remaining_ms == 0) {
-            dismiss_diff_popup_on_main();
+            g_diff_remaining_ms = (g_diff_remaining_ms > dt_ms) ? (g_diff_remaining_ms - dt_ms) : 0;
+            if (g_diff_remaining_ms == 0) {
+                dismiss_diff_popup_on_main();
+            }
         }
     }
 }
@@ -1226,6 +1233,7 @@ void macos_diff_popup_show(
                 g_diff_target = [[LlmGrammarlyDiffPopupTarget alloc] init];
             }
             g_diff_original = copied_original;
+            g_diff_has_timer = (duration_ms > 0);
             g_diff_remaining_ms = duration_ms;
             g_diff_was_hovered = false;
             g_diff_copied_until = 0.0;
@@ -1376,6 +1384,7 @@ void macos_diff_popup_show(
             NSTextField *body_view = [NSTextField labelWithAttributedString:attr];
             [body_view setSelectable:NO];
             [body_view setAllowsEditingTextAttributes:NO];
+            [body_view setUsesSingleLineMode:NO];
             [body_view setLineBreakMode:NSLineBreakByTruncatingTail];
             [body_view setMaximumNumberOfLines:5];
             [body_view setPreferredMaxLayoutWidth:(panel_w - pad_x * 2.0)];

@@ -2,7 +2,7 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,7 +17,7 @@ use crate::config::{
     model_path_supports_wrong_word_fix, normalize_ignore_words, normalize_model_url,
     partial_download_path, preset_for_url, save_config, supports_rewrite_clarity,
     supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState,
-    MODEL_PRESETS,
+    DIFF_POPUP_DISMISS_OPTIONS, MODEL_PRESETS,
 };
 use crate::controller::{controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, SharedState};
 use crate::doc_review::{
@@ -301,6 +301,7 @@ pub struct KeyboardLlmApp {
     shared_fix_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
     shared_show_diff_popup: Arc<AtomicBool>,
+    shared_diff_popup_dismiss: Arc<AtomicU32>,
     shared_dark_mode: Arc<AtomicBool>,
     shared_recording: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
@@ -353,6 +354,8 @@ impl KeyboardLlmApp {
         let shared_model_supports_wrong_words = Arc::new(AtomicBool::new(initial_supports_wrong));
         let shared_show_notifications = Arc::new(AtomicBool::new(config.show_notifications));
         let shared_show_diff_popup = Arc::new(AtomicBool::new(config.show_diff_popup));
+        let shared_diff_popup_dismiss =
+            Arc::new(AtomicU32::new(config.diff_popup_dismiss.encode_u32()));
         let shared_dark_mode = Arc::new(AtomicBool::new(config.dark_mode));
         let shared_recording = Arc::new(AtomicBool::new(false));
         let doc_review_busy = Arc::new(AtomicBool::new(false));
@@ -449,6 +452,7 @@ impl KeyboardLlmApp {
         let model_wrong_ctrl = Arc::clone(&shared_model_supports_wrong_words);
         let notif_ctrl = Arc::clone(&shared_show_notifications);
         let diff_popup_ctrl = Arc::clone(&shared_show_diff_popup);
+        let diff_popup_dismiss_ctrl = Arc::clone(&shared_diff_popup_dismiss);
         let dark_mode_ctrl = Arc::clone(&shared_dark_mode);
         let doc_busy_ctrl = Arc::clone(&doc_review_busy);
         let llm_ctrl = Arc::clone(&llm);
@@ -475,6 +479,7 @@ impl KeyboardLlmApp {
                     model_wrong_ctrl,
                     notif_ctrl,
                     diff_popup_ctrl,
+                    diff_popup_dismiss_ctrl,
                     dark_mode_ctrl,
                     doc_busy_ctrl,
                     llm_ctrl,
@@ -497,6 +502,7 @@ impl KeyboardLlmApp {
             shared_fix_wrong_words,
             shared_show_notifications,
             shared_show_diff_popup,
+            shared_diff_popup_dismiss,
             shared_dark_mode,
             shared_recording,
             doc_review_busy,
@@ -2938,7 +2944,7 @@ impl eframe::App for KeyboardLlmApp {
                 egui::ScrollArea::vertical()
                     .id_salt("live_fix_scroll")
                     .auto_shrink([false, true])
-                    .max_height((ui.available_height() - 32.0).max(160.0))
+                    .max_height((ui.available_height() - 58.0).max(160.0))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
 
@@ -3699,6 +3705,8 @@ impl eframe::App for KeyboardLlmApp {
 
                 // 4. Footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(
@@ -3727,23 +3735,6 @@ impl eframe::App for KeyboardLlmApp {
                             self.save_current_config();
                         }
 
-                        ui.add_space(10.0);
-
-                        if ui
-                            .checkbox(
-                                &mut self.config.show_diff_popup,
-                                text_regular("Diff popup", 12.0, theme.text_muted),
-                            )
-                            .on_hover_text(
-                                "Show a brief floating word-diff popup after Live Fix (auto-dismisses when you type, press Esc, or click away)",
-                            )
-                            .changed()
-                        {
-                            self.shared_show_diff_popup
-                                .store(self.config.show_diff_popup, Ordering::Relaxed);
-                            self.save_current_config();
-                        }
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -3759,6 +3750,61 @@ impl eframe::App for KeyboardLlmApp {
                                 if let Some(shell) = self.shell.as_ref() {
                                     shell.hide_window();
                                 }
+                            }
+                        });
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.config.show_diff_popup,
+                                text_regular("Diff popup", 12.0, theme.text_muted),
+                            )
+                            .on_hover_text(
+                                "Show a brief floating word-diff popup after Live Fix (auto-dismisses when you type, press Esc, or click away)",
+                            )
+                            .changed()
+                        {
+                            self.shared_show_diff_popup
+                                .store(self.config.show_diff_popup, Ordering::Relaxed);
+                            self.save_current_config();
+                        }
+
+                        ui.add_space(10.0);
+
+                        ui.add_enabled_ui(self.config.show_diff_popup, |ui| {
+                            ui.label(text_regular("Auto-dismiss:", 12.0, theme.text_muted));
+                            let mut changed = false;
+                            let combo_resp = egui::ComboBox::from_id_salt("diff_popup_dismiss")
+                                .width(104.0)
+                                .selected_text(text_regular(
+                                    self.config.diff_popup_dismiss.label(),
+                                    12.0,
+                                    theme.text_primary,
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for &opt in DIFF_POPUP_DISMISS_OPTIONS {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.diff_popup_dismiss,
+                                                opt,
+                                                opt.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            combo_resp.response.on_hover_text(
+                                "How long before the diff popup closes on its own. Choose Never to keep it open until you type, press Esc, click outside, or switch windows.",
+                            );
+                            if changed {
+                                self.shared_diff_popup_dismiss.store(
+                                    self.config.diff_popup_dismiss.encode_u32(),
+                                    Ordering::Relaxed,
+                                );
+                                self.save_current_config();
                             }
                         });
                     });

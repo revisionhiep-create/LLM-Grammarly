@@ -1,5 +1,6 @@
 use std::ffi::{c_char, CString};
 
+use crate::config::DiffPopupDismiss;
 use crate::doc_review::{compute_word_diff, DiffOp};
 
 const MAX_SNIPPET_CHARS: usize = 280;
@@ -221,11 +222,19 @@ impl DiffPopupHandle {
         Self
     }
 
-    pub fn show(&self, original: String, fixed: String, dark_mode: bool, source_window: isize) {
+    pub fn show(
+        &self,
+        original: String,
+        fixed: String,
+        dark_mode: bool,
+        source_window: isize,
+        dismiss_mode: DiffPopupDismiss,
+    ) {
         let diff = build_compact_diff_runs(&original, &fixed);
         if diff.change_count == 0 || diff.segments.is_empty() {
             return;
         }
+        let duration_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms).unwrap_or(0);
         let Ok(c_orig) = CString::new(original.replace('\0', "")) else {
             return;
         };
@@ -248,7 +257,7 @@ impl DiffPopupHandle {
                 ffi_segs.as_ptr(),
                 ffi_segs.len(),
                 diff.change_count,
-                diff.duration_ms,
+                duration_ms,
                 dark_mode,
                 c_orig.as_ptr(),
                 source_window as i32,
