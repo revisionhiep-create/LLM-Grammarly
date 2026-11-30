@@ -5,7 +5,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::config::{local_model_path, normalize_model_url, ComputeMode, HotkeyBinding};
+use crate::config::{
+    local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
+    HotkeyBinding,
+};
 use crate::downloader::{download_model, DownloadProgress};
 use crate::hotkey::{HotkeyController, HotkeyEvent};
 use crate::llm::{LlmHandle, LoadInfo};
@@ -136,6 +139,7 @@ pub fn controller_loop(
     initial_power_hotkey: Option<HotkeyBinding>,
     initial_highlight_hotkey: Option<HotkeyBinding>,
     shared_highlighted_only: Arc<AtomicBool>,
+    shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     mut llm: Arc<LlmHandle>,
@@ -624,6 +628,9 @@ pub fn controller_loop(
                                 sh.set_hotkey_label(active_hk.display_label());
                             }
                             {
+                                let supports_wrong = model_path_supports_wrong_word_fix(&dest);
+                                shared_model_supports_wrong_words
+                                    .store(supports_wrong, Ordering::Relaxed);
                                 let mut s = state.lock().unwrap();
                                 s.phase = AppPhase::On {
                                     backend_desc: info.backend_desc.clone(),
@@ -794,6 +801,40 @@ pub fn controller_loop(
                             sh.notify(
                                 "LLM Grammarly — Kept Original",
                                 &format!("Skipped unexpected model output ({reason})"),
+                                true,
+                            );
+                        }
+                    }
+                }
+                HotkeyEvent::FixProtectedImages => {
+                    let updated = {
+                        let mut s = state.lock().unwrap();
+                        if s.phase.is_on() {
+                            if let AppPhase::Fixing { backend_desc } = &s.phase {
+                                s.phase = AppPhase::On {
+                                    backend_desc: backend_desc.clone(),
+                                };
+                            }
+                            let backend_desc = match &s.phase {
+                                AppPhase::On { backend_desc } => backend_desc.clone(),
+                                _ => "Model".to_string(),
+                            };
+                            s.notice = format!(
+                                "{backend_desc} · Protected image(s) — highlight text only to fix"
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        sync_shell(true, false, Some(TaskbarProgress::None));
+                    }
+                    if shared_show_notifications.load(Ordering::Relaxed) {
+                        if let Some(sh) = shell.as_ref() {
+                            sh.notify(
+                                "LLM Grammarly — Protected Images",
+                                "Selection contains an image — skipped replace (highlight text only to fix)",
                                 true,
                             );
                         }

@@ -182,12 +182,18 @@ pub struct ThemeColors {
     pub bg_callout_hover: egui::Color32,
     pub bg_callout_active: egui::Color32,
     pub bg_keycap: egui::Color32,
+    pub keycap_bevel: egui::Color32,
     pub bg_track: egui::Color32,
     pub border_subtle: egui::Color32,
     pub border_med: egui::Color32,
     pub text_primary: egui::Color32,
     pub text_muted: egui::Color32,
+    pub text_subtle: egui::Color32,
     pub accent_fill: egui::Color32,
+    pub accent_hover: egui::Color32,
+    pub accent_soft: egui::Color32,
+    pub accent_border: egui::Color32,
+    pub accent_text: egui::Color32,
     pub btn_sec_bg: egui::Color32,
     pub btn_sec_hover: egui::Color32,
     pub dot_ready: egui::Color32,
@@ -196,6 +202,7 @@ pub struct ThemeColors {
     pub error_bg: egui::Color32,
     pub error_border: egui::Color32,
     pub error_text: egui::Color32,
+    pub diff_ins_bg: egui::Color32,
     pub selection_bg: egui::Color32,
     pub power_border_off: egui::Color32,
 }
@@ -203,57 +210,71 @@ pub struct ThemeColors {
 impl ThemeColors {
     pub const fn light() -> Self {
         Self {
-            bg_window: egui::Color32::from_rgb(244, 243, 241),         // #F4F3F1
-            bg_card: egui::Color32::from_rgb(255, 255, 255),           // #FFFFFF
-            bg_input: egui::Color32::from_rgb(250, 250, 249),          // #FAFAF9
-            bg_callout: egui::Color32::from_rgb(248, 247, 245),        // #F8F7F5
-            bg_callout_hover: egui::Color32::from_rgb(240, 238, 234),  // #F0EEEA
-            bg_callout_active: egui::Color32::from_rgb(232, 229, 223), // #E8E5DF
-            bg_keycap: egui::Color32::from_rgb(242, 240, 236),         // #F2F0EC
-            bg_track: egui::Color32::from_rgb(231, 229, 226),          // #E7E5E2
-            border_subtle: egui::Color32::from_rgb(229, 226, 220),     // #E5E2DC
-            border_med: egui::Color32::from_rgb(214, 211, 205),        // #D6D3CD
-            text_primary: egui::Color32::from_rgb(31, 29, 27),         // #1F1D1B
-            text_muted: egui::Color32::from_rgb(115, 110, 104),        // #736E68
-            accent_fill: egui::Color32::from_rgb(41, 38, 36),          // #292624
-            btn_sec_bg: egui::Color32::from_rgb(236, 234, 230),        // #ECEAE6
-            btn_sec_hover: egui::Color32::from_rgb(226, 223, 217),     // #E2DFD9
-            dot_ready: egui::Color32::from_rgb(78, 128, 96),           // #4E8060
-            dot_busy: egui::Color32::from_rgb(181, 137, 61),           // #B5893D
-            dot_off: egui::Color32::from_rgb(160, 154, 146),           // #A09A92
-            error_bg: egui::Color32::from_rgb(250, 241, 240),
-            error_border: egui::Color32::from_rgb(224, 192, 188),
-            error_text: egui::Color32::from_rgb(156, 60, 52),
-            selection_bg: egui::Color32::from_rgb(214, 211, 205),
-            power_border_off: egui::Color32::from_rgb(200, 196, 190), // #C8C4BE
+            bg_window: egui::Color32::from_rgb(245, 244, 237),         // #F5F4ED
+            bg_card: egui::Color32::from_rgb(250, 249, 245),           // #FAF9F5
+            bg_input: egui::Color32::from_rgb(255, 255, 255),          // #FFFFFF
+            bg_callout: egui::Color32::from_rgb(240, 238, 230),        // #F0EEE6
+            bg_callout_hover: egui::Color32::from_rgb(232, 230, 220),  // #E8E6DC
+            bg_callout_active: egui::Color32::from_rgb(223, 221, 210), // #DFDDD2
+            bg_keycap: egui::Color32::from_rgb(255, 255, 255),         // #FFFFFF
+            keycap_bevel: egui::Color32::from_rgb(214, 211, 200),      // #D6D3C8
+            bg_track: egui::Color32::from_rgb(229, 226, 217),          // #E5E2D9
+            border_subtle: egui::Color32::from_rgb(232, 230, 220),     // #E8E6DC
+            border_med: egui::Color32::from_rgb(209, 207, 197),        // #D1CFC5
+            text_primary: egui::Color32::from_rgb(20, 20, 19),         // #141413
+            text_muted: egui::Color32::from_rgb(94, 93, 89),           // #5E5D59
+            text_subtle: egui::Color32::from_rgb(135, 134, 127),       // #87867F
+            accent_fill: egui::Color32::from_rgb(184, 87, 56),         // #B85738
+            accent_hover: egui::Color32::from_rgb(163, 75, 47),        // #A34B2F
+            accent_soft: egui::Color32::from_rgb(246, 233, 227),       // #F6E9E3
+            accent_border: egui::Color32::from_rgb(216, 153, 130),     // #D89982
+            accent_text: egui::Color32::from_rgb(255, 255, 255),       // #FFFFFF
+            btn_sec_bg: egui::Color32::from_rgb(237, 235, 226),        // #EDEBE2
+            btn_sec_hover: egui::Color32::from_rgb(227, 224, 213),     // #E3E0D5
+            dot_ready: egui::Color32::from_rgb(63, 133, 88),           // #3F8558
+            dot_busy: egui::Color32::from_rgb(194, 136, 42),           // #C2882A
+            dot_off: egui::Color32::from_rgb(154, 152, 144),           // #9A9890
+            error_bg: egui::Color32::from_rgb(253, 242, 241),          // #FDF2F1
+            error_border: egui::Color32::from_rgb(229, 184, 179),      // #E5B8B3
+            error_text: egui::Color32::from_rgb(181, 51, 51),          // #B53333
+            diff_ins_bg: egui::Color32::from_rgb(230, 243, 234),       // #E6F3EA
+            selection_bg: egui::Color32::from_rgb(238, 216, 206),      // #EED8CE
+            power_border_off: egui::Color32::from_rgb(200, 197, 188),  // #C8C5BC
         }
     }
 
     pub const fn dark() -> Self {
         Self {
-            bg_window: egui::Color32::from_rgb(23, 22, 21),            // #171615
-            bg_card: egui::Color32::from_rgb(33, 32, 30),              // #21201E
-            bg_input: egui::Color32::from_rgb(27, 26, 24),             // #1B1A18
-            bg_callout: egui::Color32::from_rgb(40, 38, 36),           // #282624
-            bg_callout_hover: egui::Color32::from_rgb(49, 47, 44),     // #312F2C
-            bg_callout_active: egui::Color32::from_rgb(57, 54, 50),    // #393632
-            bg_keycap: egui::Color32::from_rgb(46, 44, 41),            // #2E2C29
-            bg_track: egui::Color32::from_rgb(53, 50, 47),             // #35322F
-            border_subtle: egui::Color32::from_rgb(51, 48, 44),        // #33302C
-            border_med: egui::Color32::from_rgb(71, 67, 62),           // #47433E
-            text_primary: egui::Color32::from_rgb(242, 240, 236),      // #F2F0EC
-            text_muted: egui::Color32::from_rgb(161, 155, 147),        // #A19B93
-            accent_fill: egui::Color32::from_rgb(230, 226, 220),       // #E6E2DC
-            btn_sec_bg: egui::Color32::from_rgb(46, 44, 41),           // #2E2C29
-            btn_sec_hover: egui::Color32::from_rgb(58, 55, 51),        // #3A3733
+            bg_window: egui::Color32::from_rgb(20, 20, 19),            // #141413
+            bg_card: egui::Color32::from_rgb(31, 30, 28),              // #1F1E1C
+            bg_input: egui::Color32::from_rgb(23, 22, 21),             // #171615
+            bg_callout: egui::Color32::from_rgb(38, 37, 34),           // #262522
+            bg_callout_hover: egui::Color32::from_rgb(48, 46, 43),     // #302E2B
+            bg_callout_active: egui::Color32::from_rgb(58, 56, 52),    // #3A3834
+            bg_keycap: egui::Color32::from_rgb(44, 42, 39),            // #2C2A27
+            keycap_bevel: egui::Color32::from_rgb(14, 14, 13),         // #0E0E0D
+            bg_track: egui::Color32::from_rgb(51, 49, 46),             // #33312E
+            border_subtle: egui::Color32::from_rgb(46, 45, 42),        // #2E2D2A
+            border_med: egui::Color32::from_rgb(66, 64, 60),           // #42403C
+            text_primary: egui::Color32::from_rgb(242, 240, 234),      // #F2F0EA
+            text_muted: egui::Color32::from_rgb(176, 174, 165),        // #B0AEA5
+            text_subtle: egui::Color32::from_rgb(126, 124, 117),       // #7E7C75
+            accent_fill: egui::Color32::from_rgb(217, 119, 87),        // #D97757
+            accent_hover: egui::Color32::from_rgb(226, 137, 107),      // #E2896B
+            accent_soft: egui::Color32::from_rgb(58, 37, 30),          // #3A251E
+            accent_border: egui::Color32::from_rgb(143, 77, 55),       // #8F4D37
+            accent_text: egui::Color32::from_rgb(20, 20, 19),          // #141413
+            btn_sec_bg: egui::Color32::from_rgb(43, 42, 39),           // #2B2A27
+            btn_sec_hover: egui::Color32::from_rgb(54, 52, 48),        // #363430
             dot_ready: egui::Color32::from_rgb(92, 166, 116),          // #5CA674
-            dot_busy: egui::Color32::from_rgb(214, 165, 75),           // #D6A54B
-            dot_off: egui::Color32::from_rgb(126, 120, 113),           // #7E7871
-            error_bg: egui::Color32::from_rgb(51, 31, 30),             // #331F1E
-            error_border: egui::Color32::from_rgb(110, 59, 54),        // #6E3B36
+            dot_busy: egui::Color32::from_rgb(217, 164, 74),           // #D9A44A
+            dot_off: egui::Color32::from_rgb(126, 124, 117),           // #7E7C75
+            error_bg: egui::Color32::from_rgb(52, 31, 30),             // #341F1E
+            error_border: egui::Color32::from_rgb(117, 60, 55),        // #753C37
             error_text: egui::Color32::from_rgb(240, 138, 130),        // #F08A82
-            selection_bg: egui::Color32::from_rgb(74, 70, 64),         // #4A4640
-            power_border_off: egui::Color32::from_rgb(163, 158, 150),  // #A39E96
+            diff_ins_bg: egui::Color32::from_rgb(32, 49, 38),          // #203126
+            selection_bg: egui::Color32::from_rgb(89, 53, 40),         // #593528
+            power_border_off: egui::Color32::from_rgb(102, 99, 93),    // #66635D
         }
     }
 
@@ -348,8 +369,162 @@ pub fn card_frame(theme: &ThemeColors) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.bg_card)
         .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(11))
         .inner_margin(egui::Margin::same(14))
+}
+
+pub fn hairline_divider(ui: &mut egui::Ui, theme: &ThemeColors) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        egui::Stroke::new(1.0_f32, theme.border_subtle),
+    );
+}
+
+pub fn section_overline(ui: &mut egui::Ui, theme: &ThemeColors, label: &str) {
+    ui.label(text_semibold(label.to_ascii_uppercase(), 10.5, theme.text_subtle));
+}
+
+pub fn segmented_tabs(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    id: egui::Id,
+    labels: &[&str],
+    selected: usize,
+) -> Option<usize> {
+    if labels.is_empty() {
+        return None;
+    }
+    let count = labels.len();
+    let selected = selected.min(count - 1);
+    let total_w = ui.available_width();
+    let height = 34.0;
+    let pad = 3.0;
+    let (track_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, height), egui::Sense::hover());
+
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, egui::CornerRadius::same(9), theme.bg_callout);
+    painter.rect_stroke(
+        track_rect,
+        egui::CornerRadius::same(9),
+        egui::Stroke::new(1.0_f32, theme.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner_rect = track_rect.shrink(pad);
+    let seg_w = (inner_rect.width() / count as f32).max(40.0);
+    let anim_idx = ui
+        .ctx()
+        .animate_value_with_time(id, selected as f32, 0.16)
+        .clamp(0.0, (count - 1) as f32);
+
+    let pill_rect = egui::Rect::from_min_size(
+        egui::pos2(inner_rect.left() + anim_idx * seg_w, inner_rect.top()),
+        egui::vec2(seg_w, inner_rect.height()),
+    );
+    painter.rect_filled(
+        pill_rect.translate(egui::vec2(0.0, 1.0)),
+        egui::CornerRadius::same(7),
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 18),
+    );
+    painter.rect_filled(pill_rect, egui::CornerRadius::same(7), theme.bg_card);
+    painter.rect_stroke(
+        pill_rect,
+        egui::CornerRadius::same(7),
+        egui::Stroke::new(1.0_f32, theme.border_med),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut clicked = None;
+    for (idx, label) in labels.iter().enumerate() {
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(inner_rect.left() + idx as f32 * seg_w, inner_rect.top()),
+            egui::vec2(seg_w, inner_rect.height()),
+        );
+        let resp = ui
+            .interact(seg_rect, id.with(idx), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let is_active = idx == selected;
+        if !is_active && resp.hovered() {
+            ui.painter().rect_filled(
+                seg_rect.shrink(1.0),
+                egui::CornerRadius::same(6),
+                theme.bg_callout_hover,
+            );
+        }
+        let text_col = if is_active {
+            theme.text_primary
+        } else if resp.hovered() {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        };
+        let rt = if is_active {
+            text_bold(*label, 12.5, text_col)
+        } else {
+            text_semibold(*label, 12.5, text_col)
+        };
+        let galley = egui::WidgetText::from(rt).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (seg_w - 10.0).max(20.0),
+            egui::TextStyle::Button,
+        );
+        let pos = egui::pos2(
+            seg_rect.center().x - galley.size().x * 0.5,
+            seg_rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(pos, galley, text_col);
+        if resp.clicked() {
+            clicked = Some(idx);
+        }
+    }
+    clicked
+}
+
+pub fn status_pill(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    dot_color: egui::Color32,
+    label: &str,
+    pulsing: bool,
+    ready_glow: bool,
+) {
+    let halo_alpha = if pulsing {
+        ui.ctx().request_repaint();
+        let t = ui.input(|i| i.time) as f32;
+        ((t * 3.8).sin() * 0.5 + 0.5) * 65.0 + 25.0
+    } else if ready_glow {
+        48.0
+    } else {
+        0.0
+    };
+
+    egui::Frame::new()
+        .fill(theme.bg_card)
+        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                if halo_alpha > 1.0 {
+                    let halo = egui::Color32::from_rgba_unmultiplied(
+                        dot_color.r(),
+                        dot_color.g(),
+                        dot_color.b(),
+                        halo_alpha as u8,
+                    );
+                    ui.painter().circle_filled(rect.center(), 5.8, halo);
+                }
+                ui.painter().circle_filled(rect.center(), 3.8, dot_color);
+                ui.label(text_semibold(label, 12.0, theme.text_primary));
+            });
+        });
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
@@ -550,28 +725,76 @@ pub fn render_hotkey_row(
     let mut action = HotkeyRowAction::None;
     ui.horizontal(|ui| {
         let has_binding = badge_label.is_some();
-        let (fill, text_color, strong, text) = match badge_label {
-            Some(lbl) => (theme.bg_keycap, theme.text_primary, true, lbl),
-            None => (
-                theme.bg_callout,
-                theme.text_muted,
-                false,
-                "No hotkey set".to_string(),
-            ),
+        let (fill, border_col, text_color, strong, text) = if is_recording {
+            (
+                theme.accent_soft,
+                theme.accent_border,
+                theme.text_primary,
+                true,
+                badge_label.unwrap_or_else(|| "Listening...".to_string()),
+            )
+        } else {
+            match badge_label {
+                Some(lbl) => (
+                    theme.bg_keycap,
+                    theme.border_med,
+                    theme.text_primary,
+                    true,
+                    lbl,
+                ),
+                None => (
+                    theme.bg_callout,
+                    theme.border_subtle,
+                    theme.text_subtle,
+                    false,
+                    "No hotkey set".to_string(),
+                ),
+            }
         };
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
-            .corner_radius(egui::CornerRadius::same(5))
-            .inner_margin(egui::Margin::symmetric(8, 2))
-            .show(ui, |ui| {
-                let rt = if strong {
-                    text_bold(text, 12.0, text_color)
+
+        let rt = if strong {
+            text_bold(&text, 11.5, text_color)
+        } else {
+            text_regular(&text, 11.5, text_color)
+        };
+        let galley = egui::WidgetText::from(rt).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            200.0,
+            egui::TextStyle::Button,
+        );
+        let keycap_w = (galley.size().x + 16.0).max(34.0);
+        let keycap_h = 24.0;
+        let (cap_rect, _) =
+            ui.allocate_exact_size(egui::vec2(keycap_w, keycap_h + 2.0), egui::Sense::hover());
+        let face_rect =
+            egui::Rect::from_min_size(cap_rect.min, egui::vec2(keycap_w, keycap_h));
+        let bevel_rect = face_rect.translate(egui::vec2(0.0, 2.0));
+        let painter = ui.painter();
+        if has_binding || is_recording {
+            painter.rect_filled(
+                bevel_rect,
+                egui::CornerRadius::same(6),
+                if is_recording {
+                    theme.accent_border
                 } else {
-                    text_regular(text, 11.5, text_color)
-                };
-                ui.label(rt);
-            });
+                    theme.keycap_bevel
+                },
+            );
+        }
+        painter.rect_filled(face_rect, egui::CornerRadius::same(5), fill);
+        painter.rect_stroke(
+            face_rect,
+            egui::CornerRadius::same(5),
+            egui::Stroke::new(1.0_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            face_rect.center().x - galley.size().x * 0.5,
+            face_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_color);
+
         ui.label(text_regular(description, 12.5, theme.text_muted));
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -603,11 +826,18 @@ pub fn render_hotkey_row(
                     !is_busy,
                     egui::Button::new(text_semibold(action_label, 11.5, theme.text_primary))
                         .fill(if is_recording {
-                            theme.bg_keycap
+                            theme.accent_soft
                         } else {
                             theme.btn_sec_bg
                         })
-                        .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if is_recording {
+                                theme.accent_border
+                            } else {
+                                theme.border_med
+                            },
+                        ))
                         .corner_radius(egui::CornerRadius::same(5))
                         .min_size(egui::vec2(102.0, 24.0)),
                 )
@@ -732,7 +962,7 @@ pub fn power_switch_row(
     )
 }
 
-pub fn toggle_switch_row(
+pub fn inline_switch_row(
     ui: &mut egui::Ui,
     theme: &ThemeColors,
     pill_id: egui::Id,
@@ -740,18 +970,59 @@ pub fn toggle_switch_row(
     is_on: bool,
     enabled: bool,
 ) -> egui::Response {
-    switch_row_widget(
+    let width = ui.available_width();
+    let height = 38.0;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+
+    if enabled && response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(7), theme.bg_callout_active);
+    } else if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(7), theme.bg_callout_hover);
+    }
+
+    let text_left = rect.left() + 6.0;
+    let switch_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 6.0 - 27.0, rect.center().y),
+        egui::vec2(54.0, 30.0),
+    );
+    let text_color = if enabled {
+        theme.text_primary
+    } else {
+        theme.text_subtle
+    };
+    let avail_text_w = (switch_rect.left() - 10.0 - text_left).max(40.0);
+    let galley = egui::WidgetText::from(text_semibold(label, 13.5, text_color)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        avail_text_w,
+        egui::TextStyle::Button,
+    );
+    let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, text_color);
+
+    draw_pill_switch(
         ui,
         theme,
+        switch_rect,
         pill_id,
-        44.0,
-        14.0,
-        false,
-        label,
         is_on,
         enabled,
-        false,
-    )
+        response.hovered(),
+    );
+
+    response
 }
 
 pub fn chip_button(
@@ -763,24 +1034,90 @@ pub fn chip_button(
     min_size: egui::Vec2,
     font_size: f32,
 ) -> egui::Response {
+    let text_col = if !enabled {
+        theme.text_subtle
+    } else if selected {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
     let text = if selected {
-        text_bold(label, font_size, theme.text_primary)
+        text_bold(label, font_size, text_col)
     } else {
-        text_semibold(label, font_size, theme.text_muted)
+        text_semibold(label, font_size, text_col)
     };
-    let (fill, stroke_color) = if selected {
-        (theme.btn_sec_bg, theme.text_muted)
+    let (fill, hover_fill, stroke_color) = if selected {
+        (theme.accent_soft, theme.accent_soft, theme.accent_border)
     } else {
-        (egui::Color32::TRANSPARENT, theme.border_subtle)
+        (
+            egui::Color32::TRANSPARENT,
+            theme.bg_callout_hover,
+            theme.border_subtle,
+        )
     };
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(text)
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-            .corner_radius(egui::CornerRadius::same(6))
-            .min_size(min_size),
-    )
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.hovered.bg_fill = hover_fill;
+        ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                theme.accent_border
+            } else {
+                theme.border_med
+            },
+        );
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(text)
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                .corner_radius(egui::CornerRadius::same(6))
+                .min_size(min_size),
+        )
+    })
+    .inner
+}
+
+pub fn primary_button(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    label: &str,
+    enabled: bool,
+    min_size: egui::Vec2,
+    font_size: f32,
+) -> egui::Response {
+    let (fill, hover_fill, text_col, stroke) = if enabled {
+        (
+            theme.accent_fill,
+            theme.accent_hover,
+            theme.accent_text,
+            egui::Stroke::NONE,
+        )
+    } else {
+        (
+            theme.btn_sec_bg,
+            theme.btn_sec_bg,
+            theme.text_subtle,
+            egui::Stroke::new(1.0_f32, theme.border_med),
+        )
+    };
+    let rt = if font_size >= 13.5 {
+        text_bold(label, font_size, text_col)
+    } else {
+        text_semibold(label, font_size, text_col)
+    };
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.hovered.bg_fill = hover_fill;
+        ui.visuals_mut().widgets.active.bg_fill = fill;
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(rt)
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(7))
+                .min_size(min_size),
+        )
+    })
+    .inner
 }
 
 pub fn secondary_button(
@@ -803,6 +1140,93 @@ pub fn secondary_button(
     .inner
 }
 
+pub fn collapsible_section_header(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    title: &str,
+    summary: &str,
+    expanded: bool,
+    interactive: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let height = 28.0;
+    let sense = if interactive {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let response = if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+
+    if interactive && response.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), theme.bg_callout_active);
+    } else if interactive && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), theme.bg_callout_hover);
+    }
+
+    let painter = ui.painter();
+    let chev_center = egui::pos2(rect.left() + 8.0, rect.center().y);
+    let chev_pts = if expanded {
+        vec![
+            egui::pos2(chev_center.x - 4.0, chev_center.y - 2.5),
+            egui::pos2(chev_center.x + 4.0, chev_center.y - 2.5),
+            egui::pos2(chev_center.x, chev_center.y + 3.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(chev_center.x - 2.5, chev_center.y - 4.0),
+            egui::pos2(chev_center.x + 3.0, chev_center.y),
+            egui::pos2(chev_center.x - 2.5, chev_center.y + 4.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        chev_pts,
+        theme.text_muted,
+        egui::Stroke::NONE,
+    ));
+
+    let title_x = rect.left() + 18.0;
+    let title_galley = egui::WidgetText::from(text_bold(title, 14.0, theme.text_primary))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            (width * 0.6).max(60.0),
+            egui::TextStyle::Button,
+        );
+    painter.galley(
+        egui::pos2(title_x, rect.center().y - title_galley.size().y * 0.5),
+        title_galley.clone(),
+        theme.text_primary,
+    );
+
+    let summary_max_w = (rect.right() - 6.0 - (title_x + title_galley.size().x + 10.0)).max(24.0);
+    if !summary.is_empty() && summary_max_w > 24.0 {
+        let sum_galley =
+            egui::WidgetText::from(text_regular(summary, 11.5, theme.text_muted)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                summary_max_w,
+                egui::TextStyle::Body,
+            );
+        painter.galley(
+            egui::pos2(
+                rect.right() - 4.0 - sum_galley.size().x,
+                rect.center().y - sum_galley.size().y * 0.5,
+            ),
+            sum_galley,
+            theme.text_muted,
+        );
+    }
+
+    response
+}
+
 pub fn apply_theme_visuals(ctx: &egui::Context, dark_mode: bool) {
     let theme = ThemeColors::for_mode(dark_mode);
     let mut v = if dark_mode {
@@ -821,11 +1245,11 @@ pub fn apply_theme_visuals(ctx: &egui::Context, dark_mode: bool) {
     v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, theme.border_med);
     v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, theme.text_primary);
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, theme.accent_fill);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, theme.border_med);
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, theme.text_primary);
     v.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, theme.accent_fill);
     v.selection.bg_fill = theme.selection_bg;
-    v.selection.stroke = egui::Stroke::new(1.0_f32, theme.accent_fill);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, theme.accent_border);
     ctx.set_visuals(v);
 }
 
@@ -863,11 +1287,49 @@ mod tests {
                     ))
                     .rect,
                 );
+                let _ = segmented_tabs(
+                    ui,
+                    &theme,
+                    egui::Id::new("test_tabs"),
+                    &["Live Fix", "Review Docs", "Ignore Words"],
+                    0,
+                );
+                status_pill(ui, &theme, theme.dot_ready, "Ready", false, true);
+                let sw_rect = inline_switch_row(
+                    ui,
+                    &theme,
+                    egui::Id::new("test_inline_sw"),
+                    "Fix wrong words (context)",
+                    true,
+                    true,
+                )
+                .rect;
+                let btn_rect = primary_button(
+                    ui,
+                    &theme,
+                    "Add",
+                    true,
+                    egui::vec2(74.0, 28.0),
+                    12.5,
+                )
+                .rect;
+                let hdr_rect = collapsible_section_header(
+                    ui,
+                    &theme,
+                    "Model & Storage",
+                    "GPU · Auto · 2.52 GB",
+                    false,
+                    true,
+                )
+                .rect;
+                rects.push(sw_rect);
+                rects.push(btn_rect);
+                rects.push(hdr_rect);
             });
         });
 
         assert_eq!(family_checks, (true, true, true));
-        assert_eq!(rects.len(), 4);
+        assert_eq!(rects.len(), 7);
         for r in rects {
             assert!(r.width() > 0.0 && r.height() > 0.0, "expected non-zero rect, got {r:?}");
         }

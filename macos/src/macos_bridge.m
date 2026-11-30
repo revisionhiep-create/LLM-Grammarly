@@ -424,6 +424,158 @@ void macos_free_string(char *ptr) {
     free(ptr);
 }
 
+void macos_free_bytes(uint8_t *ptr) {
+    free(ptr);
+}
+
+void *macos_clipboard_snapshot(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return NULL;
+        }
+        NSArray<NSPasteboardItem *> *items = [pb pasteboardItems];
+        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
+            [NSMutableArray arrayWithCapacity:items.count];
+        size_t totalBytes = 0;
+        const size_t maxBytes = 64u * 1024u * 1024u;
+
+        for (NSPasteboardItem *item in items) {
+            NSMutableDictionary<NSPasteboardType, NSData *> *dict =
+                [NSMutableDictionary dictionary];
+            for (NSPasteboardType type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (data != nil && data.length > 0 && data.length <= maxBytes && totalBytes <= maxBytes - data.length) {
+                    totalBytes += data.length;
+                    dict[type] = [data copy];
+                }
+            }
+            if (dict.count > 0) {
+                [snapItems addObject:dict];
+            }
+        }
+
+        return (void *)CFBridgingRetain([snapItems copy]);
+    }
+}
+
+bool macos_clipboard_restore(void *snapshotPtr) {
+    if (snapshotPtr == NULL) {
+        return false;
+    }
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return false;
+        }
+        NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
+            (__bridge NSArray<NSDictionary<NSPasteboardType, NSData *> *> *)snapshotPtr;
+        [pb clearContents];
+        if (snapItems.count == 0) {
+            return true;
+        }
+        NSMutableArray<NSPasteboardItem *> *pbItems =
+            [NSMutableArray arrayWithCapacity:snapItems.count];
+        for (NSDictionary<NSPasteboardType, NSData *> *dict in snapItems) {
+            NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+            for (NSPasteboardType type in dict) {
+                NSData *data = dict[type];
+                if (data != nil) {
+                    [item setData:data forType:type];
+                }
+            }
+            [pbItems addObject:item];
+        }
+        return [pb writeObjects:pbItems] ? true : false;
+    }
+}
+
+void macos_clipboard_snapshot_free(void *snapshotPtr) {
+    if (snapshotPtr != NULL) {
+        CFRelease(snapshotPtr);
+    }
+}
+
+uint8_t *macos_clipboard_read_type_bytes(
+    const char *uti_utf8,
+    size_t max_bytes,
+    size_t *out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (uti_utf8 == NULL || out_len == NULL) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSString *uti = [NSString stringWithUTF8String:uti_utf8];
+        if (uti == nil || uti.length == 0) {
+            return NULL;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return NULL;
+        }
+        NSData *data = [pb dataForType:uti];
+        if (data == nil || data.length == 0 || data.length > max_bytes) {
+            return NULL;
+        }
+        uint8_t *buf = (uint8_t *)malloc(data.length);
+        if (buf == NULL) {
+            return NULL;
+        }
+        memcpy(buf, data.bytes, data.length);
+        *out_len = (size_t)data.length;
+        return buf;
+    }
+}
+
+static bool is_direct_image_uti(NSString *type) {
+    if (type == nil) {
+        return false;
+    }
+    if ([type isEqualToString:NSPasteboardTypePNG]
+        || [type isEqualToString:NSPasteboardTypeTIFF]
+        || [type isEqualToString:@"public.jpeg"]
+        || [type isEqualToString:@"public.gif"]
+        || [type isEqualToString:@"public.webp"]
+        || [type isEqualToString:@"public.heic"]
+        || [type isEqualToString:@"public.bmp"]
+        || [type isEqualToString:@"public.svg-image"]
+        || [type isEqualToString:@"com.apple.pict"]) {
+        return true;
+    }
+    if (@available(macOS 11.0, *)) {
+        UTType *ut = [UTType typeWithIdentifier:type];
+        if (ut != nil && [ut conformsToType:UTTypeImage]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool macos_clipboard_has_package_or_direct_image(bool allow_direct_image) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return false;
+        }
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            for (NSPasteboardType type in item.types) {
+                if ([type isEqualToString:@"com.apple.flat-rtfd"]
+                    || [type isEqualToString:@"com.apple.rtfd"]
+                    || [type isEqualToString:NSPasteboardTypeFileURL]) {
+                    return true;
+                }
+                if (allow_direct_image && is_direct_image_uti(type)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}
+
 bool macos_shell_install(
     void *ns_view_ptr,
     const uint8_t *icon_off_rgba,

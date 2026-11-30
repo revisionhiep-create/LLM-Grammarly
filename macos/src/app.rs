@@ -13,9 +13,10 @@ use crate::backup::{
 };
 use crate::config::{
     default_backup_dir, default_model_dir, display_model_name, effective_model_dir,
-    ignore_word_collides, load_config, local_model_path, normalize_ignore_words,
-    normalize_model_url, partial_download_path, preset_for_url, save_config, AppConfig,
-    ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState, MODEL_PRESETS,
+    ignore_word_collides, load_config, local_model_path, model_path_supports_wrong_word_fix,
+    normalize_ignore_words, normalize_model_url, partial_download_path, preset_for_url,
+    save_config, supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry,
+    WindowState, MODEL_PRESETS,
 };
 use crate::controller::{controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, SharedState};
 use crate::doc_review::{
@@ -31,10 +32,12 @@ use crate::taskbar::{
     save_document_dialog, set_window_dark_titlebar, ShellBridge, ShellCommand, TaskbarProgress,
 };
 use crate::widgets::{
-    apply_theme_visuals, card_frame, chip_button, draw_neutral_progress_bar, font_regular,
-    font_semibold, format_bytes, format_eta, format_speed, heading_with_subtitle, install_fonts,
-    power_switch_row, render_hotkey_row, secondary_button, shorten_middle, text_bold,
-    text_regular, text_semibold, theme_switch, toggle_switch_row, HotkeyRowAction, ThemeColors,
+    apply_theme_visuals, card_frame, chip_button, collapsible_section_header,
+    draw_neutral_progress_bar, font_regular, font_semibold, format_bytes, format_eta,
+    format_speed, hairline_divider, heading_with_subtitle, inline_switch_row, install_fonts,
+    power_switch_row, primary_button, render_hotkey_row, secondary_button, section_overline,
+    segmented_tabs, shorten_middle, status_pill, text_bold, text_regular, text_semibold,
+    theme_switch, HotkeyRowAction, ThemeColors,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +61,7 @@ struct IgnoreWordsUiState {
 struct DocReviewUiState {
     doc: Option<LoadedDocument>,
     prompt_mode: PromptMode,
+    active_run_prompt_mode: PromptMode,
     scope: ReviewScope,
     current_batch: usize,
     side_by_side: bool,
@@ -91,6 +95,7 @@ impl DocReviewUiState {
         Self {
             doc: None,
             prompt_mode: PromptMode::GrammarOnly,
+            active_run_prompt_mode: PromptMode::GrammarOnly,
             scope: ReviewScope::OneBatch,
             current_batch: 0,
             side_by_side: false,
@@ -292,6 +297,7 @@ pub struct KeyboardLlmApp {
     shared_compute_mode: Arc<Mutex<ComputeMode>>,
     shared_hotkey: Arc<Mutex<HotkeyBinding>>,
     shared_highlighted_only: Arc<AtomicBool>,
+    shared_fix_wrong_words: Arc<AtomicBool>,
     shared_show_notifications: Arc<AtomicBool>,
     shared_recording: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
@@ -312,6 +318,7 @@ pub struct KeyboardLlmApp {
     recording_hotkey: Option<HotkeyTarget>,
     hotkey_hint: Option<String>,
     browsing_folder: Arc<AtomicBool>,
+    model_settings_open: bool,
     active_tab: ActiveTab,
     doc_state: DocReviewUiState,
     ignore_state: IgnoreWordsUiState,
@@ -337,6 +344,10 @@ impl KeyboardLlmApp {
         let shared_compute_mode = Arc::new(Mutex::new(config.compute_mode));
         let shared_hotkey = Arc::new(Mutex::new(config.hotkey));
         let shared_highlighted_only = Arc::new(AtomicBool::new(config.fix_highlighted_only));
+        let shared_fix_wrong_words = Arc::new(AtomicBool::new(config.fix_wrong_words));
+        let initial_supports_wrong =
+            supports_wrong_word_fix(normalize_model_url(&config.model_url).ok().as_deref());
+        let shared_model_supports_wrong_words = Arc::new(AtomicBool::new(initial_supports_wrong));
         let shared_show_notifications = Arc::new(AtomicBool::new(config.show_notifications));
         let shared_recording = Arc::new(AtomicBool::new(false));
         let doc_review_busy = Arc::new(AtomicBool::new(false));
@@ -413,6 +424,8 @@ impl KeyboardLlmApp {
         let hotkey = HotkeyController::spawn(
             Arc::clone(&llm),
             Arc::clone(&shared_highlighted_only),
+            Arc::clone(&shared_fix_wrong_words),
+            Arc::clone(&shared_model_supports_wrong_words),
             Arc::clone(&shared_recording),
             Arc::clone(&doc_review_busy),
             Arc::new(move |evt| {
@@ -428,6 +441,7 @@ impl KeyboardLlmApp {
         let compute_ctrl = Arc::clone(&shared_compute_mode);
         let hk_ctrl = Arc::clone(&shared_hotkey);
         let hl_ctrl = Arc::clone(&shared_highlighted_only);
+        let model_wrong_ctrl = Arc::clone(&shared_model_supports_wrong_words);
         let notif_ctrl = Arc::clone(&shared_show_notifications);
         let doc_busy_ctrl = Arc::clone(&doc_review_busy);
         let llm_ctrl = Arc::clone(&llm);
@@ -451,6 +465,7 @@ impl KeyboardLlmApp {
                     init_power_hk,
                     init_hl_hk,
                     hl_ctrl,
+                    model_wrong_ctrl,
                     notif_ctrl,
                     doc_busy_ctrl,
                     llm_ctrl,
@@ -470,6 +485,7 @@ impl KeyboardLlmApp {
             shared_compute_mode,
             shared_hotkey,
             shared_highlighted_only,
+            shared_fix_wrong_words,
             shared_show_notifications,
             shared_recording,
             doc_review_busy,
@@ -490,6 +506,7 @@ impl KeyboardLlmApp {
             recording_hotkey: None,
             hotkey_hint: None,
             browsing_folder: Arc::new(AtomicBool::new(false)),
+            model_settings_open: false,
             active_tab: ActiveTab::LiveFix,
             doc_state,
             ignore_state: IgnoreWordsUiState::default(),
@@ -822,12 +839,28 @@ impl KeyboardLlmApp {
         let (tx, rx) = mpsc::channel();
         let preserve_markdown = doc.format == DocFormat::Markdown;
         let auto_accept_unflagged = scope == ReviewScope::WholeFile;
+        let active_supports_wrong = {
+            let s = self.state.lock().unwrap();
+            s.active_model_path
+                .as_deref()
+                .map(model_path_supports_wrong_word_fix)
+                .unwrap_or_else(|| {
+                    supports_wrong_word_fix(normalize_model_url(&self.url_input).ok().as_deref())
+                })
+        };
+        let effective_mode = if !active_supports_wrong
+            && self.doc_state.prompt_mode == PromptMode::GrammarAndWrongWords
+        {
+            PromptMode::GrammarOnly
+        } else {
+            self.doc_state.prompt_mode
+        };
 
         match spawn_review_worker(
             Arc::clone(&self.llm),
             work_items,
             total_batches,
-            self.doc_state.prompt_mode,
+            effective_mode,
             preserve_markdown,
             auto_accept_unflagged,
             Arc::clone(&cancel),
@@ -837,6 +870,7 @@ impl KeyboardLlmApp {
         ) {
             Ok(handle) => {
                 self.doc_state.running = true;
+                self.doc_state.active_run_prompt_mode = effective_mode;
                 self.doc_state.cancel = Some(cancel);
                 self.doc_state.worker_rx = Some(rx);
                 self.doc_state.worker_join = Some(handle);
@@ -1058,7 +1092,7 @@ impl KeyboardLlmApp {
                                     item.length_delta_pct = delta;
                                     item.error = None;
                                     let sanity_flagged = changed
-                                        && self.doc_state.prompt_mode == PromptMode::GrammarOnly
+                                        && self.doc_state.active_run_prompt_mode.uses_grammar_sanity_check()
                                         && crate::llm::check_grammar_output_sanity(
                                             &item.original,
                                             &fixed,
@@ -1144,6 +1178,7 @@ impl KeyboardLlmApp {
         theme: &ThemeColors,
         phase: &AppPhase,
         preview_cached: bool,
+        model_supports_wrong_words: bool,
     ) {
         let model_busy = matches!(
             phase,
@@ -1278,37 +1313,75 @@ impl KeyboardLlmApp {
                         });
 
                     // Prompt Mode selector
+                    let effective_doc_mode = if !model_supports_wrong_words
+                        && self.doc_state.prompt_mode == PromptMode::GrammarAndWrongWords
+                    {
+                        PromptMode::GrammarOnly
+                    } else {
+                        self.doc_state.prompt_mode
+                    };
                     ui.horizontal(|ui| {
                         ui.label(text_semibold("Prompt Mode", 13.0, theme.text_primary));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if chip_button(
-                                ui,
-                                theme,
-                                "Rewrite for Clarity",
-                                self.doc_state.prompt_mode == PromptMode::RewriteClarity,
-                                !running,
-                                egui::vec2(130.0, 26.0),
-                                12.0,
-                            )
-                            .clicked()
-                            {
-                                self.doc_state.prompt_mode = PromptMode::RewriteClarity;
-                            }
-                            if chip_button(
-                                ui,
-                                theme,
-                                "Spelling / Grammar Only",
-                                self.doc_state.prompt_mode == PromptMode::GrammarOnly,
-                                !running,
-                                egui::vec2(156.0, 26.0),
-                                12.0,
-                            )
-                            .clicked()
-                            {
-                                self.doc_state.prompt_mode = PromptMode::GrammarOnly;
-                            }
-                        });
+                        if !model_supports_wrong_words {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(text_regular(
+                                        "Wrong-word fix requires GPU / CPU Strong",
+                                        11.0,
+                                        theme.text_muted,
+                                    ));
+                                },
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if chip_button(
+                            ui,
+                            theme,
+                            "Grammar Only",
+                            effective_doc_mode == PromptMode::GrammarOnly,
+                            !running,
+                            egui::vec2(106.0, 26.0),
+                            12.0,
+                        )
+                        .clicked()
+                        {
+                            self.doc_state.prompt_mode = PromptMode::GrammarOnly;
+                        }
+                        let wrong_word_hover = if model_supports_wrong_words {
+                            "Fix spelling, grammar, and obvious wrong muscle-memory words without rephrasing"
+                        } else {
+                            "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
+                        };
+                        if chip_button(
+                            ui,
+                            theme,
+                            "Grammar + Wrong Words",
+                            effective_doc_mode == PromptMode::GrammarAndWrongWords,
+                            !running && model_supports_wrong_words,
+                            egui::vec2(162.0, 26.0),
+                            12.0,
+                        )
+                        .on_hover_text(wrong_word_hover)
+                        .clicked()
+                        {
+                            self.doc_state.prompt_mode = PromptMode::GrammarAndWrongWords;
+                        }
+                        if chip_button(
+                            ui,
+                            theme,
+                            "Rewrite Clarity",
+                            effective_doc_mode == PromptMode::RewriteClarity,
+                            !running,
+                            egui::vec2(110.0, 26.0),
+                            12.0,
+                        )
+                        .clicked()
+                        {
+                            self.doc_state.prompt_mode = PromptMode::RewriteClarity;
+                        }
                     });
 
                     // Review Scope selector
@@ -1411,28 +1484,15 @@ impl KeyboardLlmApp {
                             ReviewScope::OneBatch => "Review Current Batch",
                             ReviewScope::WholeFile => "Fix Whole File",
                         };
-                        let (fill, text_col, stroke) = if can_start {
-                            (
-                                theme.accent_fill,
-                                theme.bg_card,
-                                egui::Stroke::NONE,
-                            )
-                        } else {
-                            (
-                                theme.btn_sec_bg,
-                                theme.text_muted,
-                                egui::Stroke::new(1.0_f32, theme.border_med),
-                            )
-                        };
                         let clicked = ui
                             .with_layout(egui::Layout::top_down_justified(egui::Align::Center), |ui| {
-                                ui.add_enabled(
+                                primary_button(
+                                    ui,
+                                    theme,
+                                    run_label,
                                     can_start,
-                                    egui::Button::new(text_bold(run_label, 14.0, text_col))
-                                        .fill(fill)
-                                        .stroke(stroke)
-                                        .corner_radius(egui::CornerRadius::same(8))
-                                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                                    egui::vec2(ui.available_width(), 38.0),
+                                    14.0,
                                 )
                                 .clicked()
                             })
@@ -1633,27 +1693,51 @@ impl KeyboardLlmApp {
                                                 12.5,
                                                 theme.text_primary,
                                             ));
-                                            let (status_lbl, status_col) =
+                                            let (status_lbl, status_col, status_bg) =
                                                 if item.suggested.is_some() && !item.has_change() {
-                                                    ("No changes", theme.text_muted)
+                                                    ("No changes", theme.text_muted, theme.bg_card)
                                                 } else {
                                                     match item.decision {
-                                                        ReviewDecision::Accepted => {
-                                                            ("Accepted", theme.dot_ready)
-                                                        }
+                                                        ReviewDecision::Accepted => (
+                                                            "Accepted",
+                                                            theme.dot_ready,
+                                                            theme.diff_ins_bg,
+                                                        ),
                                                         ReviewDecision::Rejected => {
-                                                            ("Rejected", theme.text_muted)
+                                                            ("Rejected", theme.text_muted, theme.bg_card)
                                                         }
                                                         ReviewDecision::Pending => {
                                                             if item.suggested.is_some() {
-                                                                ("Pending review", theme.dot_busy)
+                                                                (
+                                                                    "Pending review",
+                                                                    theme.dot_busy,
+                                                                    theme.bg_card,
+                                                                )
                                                             } else {
-                                                                ("Not reviewed", theme.dot_off)
+                                                                (
+                                                                    "Not reviewed",
+                                                                    theme.dot_off,
+                                                                    theme.bg_card,
+                                                                )
                                                             }
                                                         }
                                                     }
                                                 };
-                                            ui.label(text_semibold(status_lbl, 11.5, status_col));
+                                            egui::Frame::new()
+                                                .fill(status_bg)
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    theme.border_subtle,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(10))
+                                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(text_semibold(
+                                                        status_lbl,
+                                                        11.0,
+                                                        status_col,
+                                                    ));
+                                                });
 
                                             if let Some(pct) = item.length_delta_pct {
                                                 ui.with_layout(
@@ -2164,25 +2248,15 @@ impl KeyboardLlmApp {
                         }
 
                         let can_add = !self.ignore_state.word_input.trim().is_empty();
-                        let (fill, text_col, stroke) = if can_add {
-                            (theme.accent_fill, theme.bg_card, egui::Stroke::NONE)
-                        } else {
-                            (
-                                theme.btn_sec_bg,
-                                theme.text_muted,
-                                egui::Stroke::new(1.0_f32, theme.border_med),
-                            )
-                        };
-                        if ui
-                            .add_enabled(
-                                can_add,
-                                egui::Button::new(text_bold("Add", 12.5, text_col))
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .min_size(egui::vec2(74.0, 28.0)),
-                            )
-                            .clicked()
+                        if primary_button(
+                            ui,
+                            theme,
+                            "Add",
+                            can_add,
+                            egui::vec2(74.0, 28.0),
+                            12.5,
+                        )
+                        .clicked()
                         {
                             add_clicked = true;
                         }
@@ -2348,95 +2422,90 @@ impl KeyboardLlmApp {
                             {
                                 continue;
                             }
+                            if shown > 0 {
+                                hairline_divider(ui, theme);
+                            }
                             shown += 1;
 
-                            egui::Frame::new()
-                                .fill(theme.bg_callout)
-                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    let row_w = ui.available_width();
-                                    ui.set_width(row_w);
+                            let row_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row_w, 28.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(text_semibold(
+                                                "×",
+                                                12.5,
+                                                theme.text_muted,
+                                            ))
+                                            .fill(egui::Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                theme.border_subtle,
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(5))
+                                            .min_size(egui::vec2(26.0, 24.0)),
+                                        )
+                                        .on_hover_text("Remove")
+                                        .clicked()
+                                    {
+                                        row_action = Some(RowAction::Remove(idx));
+                                    }
+
+                                    if chip_button(
+                                        ui,
+                                        theme,
+                                        "Ignore Boundary",
+                                        entry.ignore_word_boundary,
+                                        true,
+                                        egui::vec2(104.0, 24.0),
+                                        11.0,
+                                    )
+                                    .on_hover_text(
+                                        "Ignore Word Boundary: also match inside longer words",
+                                    )
+                                    .clicked()
+                                    {
+                                        row_action = Some(RowAction::ToggleBoundary(idx));
+                                    }
+
+                                    if chip_button(
+                                        ui,
+                                        theme,
+                                        "Match Case",
+                                        entry.match_case,
+                                        true,
+                                        egui::vec2(78.0, 24.0),
+                                        11.0,
+                                    )
+                                    .on_hover_text(
+                                        "Match Case: require exact capitalization",
+                                    )
+                                    .clicked()
+                                    {
+                                        row_action = Some(RowAction::ToggleCase(idx));
+                                    }
+
+                                    let rem_w = ui.available_width().max(40.0);
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(row_w, 24.0),
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        egui::vec2(rem_w, 26.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(text_semibold(
-                                                        "×",
-                                                        12.5,
-                                                        theme.text_muted,
-                                                    ))
-                                                    .fill(egui::Color32::TRANSPARENT)
-                                                    .stroke(egui::Stroke::new(
-                                                        1.0_f32,
-                                                        theme.border_subtle,
-                                                    ))
-                                                    .corner_radius(egui::CornerRadius::same(5))
-                                                    .min_size(egui::vec2(26.0, 24.0)),
-                                                )
-                                                .on_hover_text("Remove")
-                                                .clicked()
-                                            {
-                                                row_action = Some(RowAction::Remove(idx));
-                                            }
-
-                                            if chip_button(
-                                                ui,
-                                                theme,
-                                                "Ignore Boundary",
-                                                entry.ignore_word_boundary,
-                                                true,
-                                                egui::vec2(104.0, 24.0),
-                                                11.0,
+                                            ui.add(
+                                                egui::Label::new(text_semibold(
+                                                    &entry.word,
+                                                    13.0,
+                                                    theme.text_primary,
+                                                ))
+                                                .truncate(),
                                             )
-                                            .on_hover_text(
-                                                "Ignore Word Boundary: also match inside longer words",
-                                            )
-                                            .clicked()
-                                            {
-                                                row_action = Some(RowAction::ToggleBoundary(idx));
-                                            }
-
-                                            if chip_button(
-                                                ui,
-                                                theme,
-                                                "Match Case",
-                                                entry.match_case,
-                                                true,
-                                                egui::vec2(78.0, 24.0),
-                                                11.0,
-                                            )
-                                            .on_hover_text(
-                                                "Match Case: require exact capitalization",
-                                            )
-                                            .clicked()
-                                            {
-                                                row_action = Some(RowAction::ToggleCase(idx));
-                                            }
-
-                                            let rem_w = ui.available_width().max(40.0);
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(rem_w, 24.0),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(text_semibold(
-                                                            &entry.word,
-                                                            13.0,
-                                                            theme.text_primary,
-                                                        ))
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&entry.word);
-                                                },
-                                            );
+                                            .on_hover_text(&entry.word);
                                         },
                                     );
-                                });
+                                },
+                            );
                         }
 
                         if shown == 0 {
@@ -2529,7 +2598,7 @@ fn build_inline_diff_job(ops: &[DiffOp], theme: &ThemeColors) -> egui::text::Lay
                     egui::TextFormat {
                         font_id: font_ins.clone(),
                         color: theme.dot_ready,
-                        background: theme.bg_keycap,
+                        background: theme.diff_ins_bg,
                         ..Default::default()
                     },
                 );
@@ -2578,7 +2647,7 @@ fn build_side_diff_jobs(
                     egui::TextFormat {
                         font_id: font_ins.clone(),
                         color: theme.dot_ready,
-                        background: theme.bg_keycap,
+                        background: theme.diff_ins_bg,
                         ..Default::default()
                     },
                 );
@@ -2719,6 +2788,13 @@ impl eframe::App for KeyboardLlmApp {
         let is_compute_changed = is_on
             && !is_different_from_active
             && Some(self.config.compute_mode) != active_compute_mode;
+        let model_supports_wrong_words = if is_on {
+            active_model_path
+                .as_deref()
+                .map_or(true, model_path_supports_wrong_word_fix)
+        } else {
+            supports_wrong_word_fix(normalized_preview.as_deref())
+        };
 
         if self.config.dark_mode != self.applied_dark_mode {
             apply_theme_visuals(ctx, self.config.dark_mode);
@@ -2769,22 +2845,16 @@ impl eframe::App for KeyboardLlmApp {
                             AppPhase::Fixing { .. } => (theme.dot_busy, "Fixing...".to_string()),
                             AppPhase::Unloading => (theme.dot_busy, "Unloading...".to_string()),
                         };
-                        egui::Frame::new()
-                            .fill(theme.bg_card)
-                            .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                            .corner_radius(egui::CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(8.0, 8.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(rect.center(), 4.0, dot_color);
-                                    ui.label(text_semibold(status_text, 12.5, theme.text_primary));
-                                });
-                            });
+                        let is_ready_status = matches!(phase, AppPhase::On { .. });
+                        let is_busy_status = phase.is_busy();
+                        status_pill(
+                            ui,
+                            &theme,
+                            dot_color,
+                            &status_text,
+                            is_busy_status,
+                            is_ready_status,
+                        );
 
                         ui.add_space(6.0);
                         if theme_switch(ui, self.config.dark_mode, &theme).clicked() {
@@ -2798,53 +2868,42 @@ impl eframe::App for KeyboardLlmApp {
                 });
 
                 // 1b. Tab switcher
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if chip_button(
-                        ui,
-                        &theme,
-                        "Live Fix",
-                        self.active_tab == ActiveTab::LiveFix,
-                        true,
-                        egui::vec2(92.0, 28.0),
-                        13.0,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = ActiveTab::LiveFix;
-                        self.ignore_state.confirm_clear_all = false;
+                let selected_tab = match self.active_tab {
+                    ActiveTab::LiveFix => 0,
+                    ActiveTab::ReviewDocs => 1,
+                    ActiveTab::IgnoreWords => 2,
+                };
+                if let Some(next_tab) = segmented_tabs(
+                    ui,
+                    &theme,
+                    ui.id().with("main_tabs"),
+                    &["Live Fix", "Review Docs", "Ignore Words"],
+                    selected_tab,
+                ) {
+                    match next_tab {
+                        0 => {
+                            self.active_tab = ActiveTab::LiveFix;
+                            self.ignore_state.confirm_clear_all = false;
+                        }
+                        1 => {
+                            self.active_tab = ActiveTab::ReviewDocs;
+                            self.ignore_state.confirm_clear_all = false;
+                        }
+                        _ => {
+                            self.active_tab = ActiveTab::IgnoreWords;
+                        }
                     }
-                    if chip_button(
-                        ui,
-                        &theme,
-                        "Review Docs",
-                        self.active_tab == ActiveTab::ReviewDocs,
-                        true,
-                        egui::vec2(112.0, 28.0),
-                        13.0,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = ActiveTab::ReviewDocs;
-                        self.ignore_state.confirm_clear_all = false;
-                    }
-                    if chip_button(
-                        ui,
-                        &theme,
-                        "Ignore Words",
-                        self.active_tab == ActiveTab::IgnoreWords,
-                        true,
-                        egui::vec2(116.0, 28.0),
-                        13.0,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = ActiveTab::IgnoreWords;
-                    }
-                });
+                }
 
                 match self.active_tab {
                     ActiveTab::LiveFix => {
+                egui::ScrollArea::vertical()
+                    .id_salt("live_fix_scroll")
+                    .auto_shrink([false, true])
+                    .max_height((ui.available_height() - 32.0).max(160.0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+
                 // 2. Main Power & Interactive Download Card
                 card_frame(&theme).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -3053,9 +3112,12 @@ impl eframe::App for KeyboardLlmApp {
                         }
                     }
 
+                    ui.add_space(2.0);
+                    hairline_divider(ui, &theme);
+
                     // Highlighted-only mode switch row
                     let is_fixing = matches!(phase, AppPhase::Fixing { .. });
-                    let hl_resp = toggle_switch_row(
+                    let hl_resp = inline_switch_row(
                         ui,
                         &theme,
                         egui::Id::new("fix_highlighted_only_switch"),
@@ -3077,6 +3139,34 @@ impl eframe::App for KeyboardLlmApp {
                             }
                         }
                     }
+
+                    hairline_divider(ui, &theme);
+
+                    // Wrong-word context fix switch row (GPU / CPU Strong / custom models)
+                    let wrong_word_hover = if model_supports_wrong_words {
+                        "Replaces muscle-memory wrong words and homophones using sentence context (GPU, CPU Strong, or custom models)"
+                    } else {
+                        "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
+                    };
+                    let wrong_word_resp = inline_switch_row(
+                        ui,
+                        &theme,
+                        egui::Id::new("fix_wrong_words_switch"),
+                        "Fix wrong words (context)",
+                        self.config.fix_wrong_words && model_supports_wrong_words,
+                        !is_fixing && model_supports_wrong_words,
+                    )
+                    .on_hover_text(wrong_word_hover);
+                    if wrong_word_resp.clicked() {
+                        self.config.fix_wrong_words = !self.config.fix_wrong_words;
+                        self.shared_fix_wrong_words
+                            .store(self.config.fix_wrong_words, Ordering::Relaxed);
+                        self.save_current_config();
+                    }
+
+                    hairline_divider(ui, &theme);
+                    ui.add_space(2.0);
+                    section_overline(ui, &theme, "HOTKEYS");
 
                     // Hotkey rows (Fix, On / Off toggle, Highlight mode toggle)
                     let is_busy_hotkey = matches!(
@@ -3249,23 +3339,66 @@ impl eframe::App for KeyboardLlmApp {
                     }
                 });
 
-                // 3. Model Source & Storage Folder Card
+                // 3. Model Source & Storage Folder Card (collapsible)
+                let is_downloading = matches!(phase, AppPhase::Downloading { .. });
+                let is_busy_loading = matches!(
+                    phase,
+                    AppPhase::Loading | AppPhase::Unloading | AppPhase::Fixing { .. }
+                );
+                let force_expand_model = cached_size.is_none()
+                    || is_downloading
+                    || is_different_from_active
+                    || is_compute_changed;
+                let model_expanded = self.model_settings_open || force_expand_model;
+
                 card_frame(&theme).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
 
-                    let is_downloading = matches!(phase, AppPhase::Downloading { .. });
-                    let is_busy_loading = matches!(
-                        phase,
-                        AppPhase::Loading | AppPhase::Unloading | AppPhase::Fixing { .. }
-                    );
+                    let model_summary =
+                        if let Some(preset) = preset_for_url(normalized_preview.as_deref()) {
+                            preset.label.to_string()
+                        } else if let Some(norm) = normalized_preview.as_deref() {
+                            display_model_name(norm).to_string()
+                        } else {
+                            "Custom model".to_string()
+                        };
+                    let compute_summary = match self.config.compute_mode {
+                        ComputeMode::Auto => "Auto",
+                        ComputeMode::Cpu => "CPU Only",
+                    };
+                    let cache_short = match cached_size {
+                        Some(sz) => format_bytes(sz),
+                        None if part_size.is_some() => {
+                            format!("Partial {}", format_bytes(part_size.unwrap()))
+                        }
+                        None => "Not downloaded".to_string(),
+                    };
+
+                    let summary = format!("{model_summary} · {compute_summary} · {cache_short}");
+                    if collapsible_section_header(
+                        ui,
+                        &theme,
+                        "Model & Storage",
+                        &summary,
+                        model_expanded,
+                        !force_expand_model,
+                    )
+                    .clicked()
+                        && !force_expand_model
+                    {
+                        self.model_settings_open = !self.model_settings_open;
+                    }
+
+                    if model_expanded {
+                        hairline_divider(ui, &theme);
 
                     ui.horizontal(|ui| {
                         ui.label(heading_with_subtitle(
                             "Model Download Link",
                             "(Hugging Face GGUF)",
-                            15.0,
-                            12.0,
+                            14.0,
+                            11.5,
                             &theme,
                         ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3332,20 +3465,15 @@ impl eframe::App for KeyboardLlmApp {
                                 || is_different_from_active
                                 || is_compute_changed);
 
-                        if ui
-                            .add_enabled(
-                                can_click_dl,
-                                egui::Button::new(text_semibold(
-                                    dl_label,
-                                    12.5,
-                                    theme.text_primary,
-                                ))
-                                .fill(theme.btn_sec_bg)
-                                .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .min_size(egui::vec2(130.0, 28.0)),
-                            )
-                            .clicked()
+                        if primary_button(
+                            ui,
+                            &theme,
+                            dl_label,
+                            can_click_dl,
+                            egui::vec2(130.0, 28.0),
+                            12.5,
+                        )
+                        .clicked()
                         {
                             let url = self.url_input.clone();
                             if let Ok(norm) = normalize_model_url(&url) {
@@ -3434,8 +3562,8 @@ impl eframe::App for KeyboardLlmApp {
                     });
 
                     ui.add_space(2.0);
-                    ui.separator();
-                    ui.add_space(1.0);
+                    hairline_divider(ui, &theme);
+                    ui.add_space(2.0);
 
                     // Model Storage Folder selector
                     let is_custom_dir = self.config.model_dir.is_some();
@@ -3527,7 +3655,9 @@ impl eframe::App for KeyboardLlmApp {
                             self.apply_storage_dir(default_model_dir());
                         }
                     });
+                    }
                 });
+                    });
 
                 // 4. Footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -3586,6 +3716,7 @@ impl eframe::App for KeyboardLlmApp {
                             &theme,
                             &phase,
                             cached_size.is_some(),
+                            model_supports_wrong_words,
                         );
                     }
                     ActiveTab::IgnoreWords => {

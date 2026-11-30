@@ -64,6 +64,18 @@ pub fn preset_by_key(key: &str) -> Option<&'static ModelPreset> {
     }
 }
 
+pub fn supports_wrong_word_fix(normalized_url: Option<&str>) -> bool {
+    normalized_url != Some(CPU_WEAK_MODEL_URL)
+}
+
+pub fn model_path_supports_wrong_word_fix(path: &Path) -> bool {
+    let weak_name = display_model_name(CPU_WEAK_MODEL_URL);
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(|name| !name.eq_ignore_ascii_case(&weak_name))
+        .unwrap_or(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBinding {
     pub ctrl: bool,
@@ -202,6 +214,7 @@ pub struct AppConfig {
     pub compute_mode: ComputeMode,
     pub hotkey: HotkeyBinding,
     pub fix_highlighted_only: bool,
+    pub fix_wrong_words: bool,
     pub toggle_power_hotkey: Option<HotkeyBinding>,
     pub toggle_highlight_hotkey: Option<HotkeyBinding>,
     pub minimize_to_tray_on_close: bool,
@@ -221,6 +234,7 @@ impl Default for AppConfig {
             compute_mode: ComputeMode::Auto,
             hotkey: HotkeyBinding::default(),
             fix_highlighted_only: false,
+            fix_wrong_words: false,
             toggle_power_hotkey: None,
             toggle_highlight_hotkey: None,
             minimize_to_tray_on_close: false,
@@ -798,5 +812,43 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn fix_wrong_words_defaults_false_and_gates_cpu_weak() {
+        let def = AppConfig::default();
+        assert!(!def.fix_wrong_words);
+
+        let legacy_json =
+            r#"{"model_url":"https://huggingface.co/a/b/resolve/main/m.gguf"}"#;
+        let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!decoded_legacy.fix_wrong_words);
+
+        let mut cfg = AppConfig::default();
+        cfg.fix_wrong_words = true;
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.fix_wrong_words);
+
+        assert!(supports_wrong_word_fix(Some(DEFAULT_MODEL_URL)));
+        assert!(supports_wrong_word_fix(Some(CPU_STRONG_MODEL_URL)));
+        assert!(!supports_wrong_word_fix(Some(CPU_WEAK_MODEL_URL)));
+        assert!(supports_wrong_word_fix(Some(
+            "https://huggingface.co/custom/model/resolve/main/custom.gguf"
+        )));
+        assert!(supports_wrong_word_fix(None));
+
+        assert!(model_path_supports_wrong_word_fix(Path::new(
+            "/Models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        )));
+        assert!(model_path_supports_wrong_word_fix(Path::new(
+            "/Models/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        )));
+        assert!(!model_path_supports_wrong_word_fix(Path::new(
+            "/Models/Qwen3.5-0.8B-Q8_0.gguf"
+        )));
+        assert!(model_path_supports_wrong_word_fix(Path::new(
+            "/Models/custom.gguf"
+        )));
     }
 }

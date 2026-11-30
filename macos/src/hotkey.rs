@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::HotkeyBinding;
-use crate::llm::LlmHandle;
+use crate::llm::{LlmHandle, PromptMode};
 
 const HOTKEY_FIX_ID: u32 = 1;
 const HOTKEY_TOGGLE_POWER_ID: u32 = 2;
@@ -38,6 +38,16 @@ extern "C" {
     fn macos_clipboard_read_text() -> *mut c_char;
     fn macos_clipboard_write_text(utf8: *const c_char) -> bool;
     fn macos_free_string(ptr: *mut c_char);
+    fn macos_free_bytes(ptr: *mut u8);
+    fn macos_clipboard_snapshot() -> *mut c_void;
+    fn macos_clipboard_restore(snapshot: *mut c_void) -> bool;
+    fn macos_clipboard_snapshot_free(snapshot: *mut c_void);
+    fn macos_clipboard_read_type_bytes(
+        uti_utf8: *const c_char,
+        max_bytes: usize,
+        out_len: *mut usize,
+    ) -> *mut u8;
+    fn macos_clipboard_has_package_or_direct_image(allow_direct_image: bool) -> bool;
 }
 
 pub fn is_accessibility_trusted() -> bool {
@@ -57,6 +67,7 @@ pub enum HotkeyEvent {
     FixSucceeded { elapsed_ms: u128, changed: bool },
     FixCopiedToClipboard { elapsed_ms: u128 },
     FixSkipped { elapsed_ms: u128, reason: &'static str },
+    FixProtectedImages,
     FixNotice(String),
     FixError(String),
     TogglePowerRequested,
@@ -103,6 +114,8 @@ impl HotkeyController {
     pub fn spawn(
         llm: Arc<LlmHandle>,
         fix_highlighted_only: Arc<AtomicBool>,
+        fix_wrong_words: Arc<AtomicBool>,
+        model_supports_wrong_words: Arc<AtomicBool>,
         recording_hotkey: Arc<AtomicBool>,
         doc_review_busy: Arc<AtomicBool>,
         notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
@@ -125,6 +138,8 @@ impl HotkeyController {
                 hotkey_thread(
                     cmd_rx,
                     fix_highlighted_only,
+                    fix_wrong_words,
+                    model_supports_wrong_words,
                     recording_hotkey,
                     doc_review_busy,
                     llm,
@@ -337,9 +352,12 @@ fn register_mac_hotkey(id: u32, name: Option<&str>, binding: HotkeyBinding) -> R
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hotkey_thread(
     rx: mpsc::Receiver<LoopMsg>,
     fix_highlighted_only: Arc<AtomicBool>,
+    fix_wrong_words: Arc<AtomicBool>,
+    model_supports_wrong_words: Arc<AtomicBool>,
     recording_hotkey: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     llm: Arc<LlmHandle>,
@@ -430,6 +448,13 @@ fn hotkey_thread(
                         let guard = InProgressGuard(Arc::clone(&in_progress));
                         let binding = active_binding;
                         let highlighted_only = fix_highlighted_only.load(Ordering::Relaxed);
+                        let prompt_mode = if fix_wrong_words.load(Ordering::Relaxed)
+                            && model_supports_wrong_words.load(Ordering::Relaxed)
+                        {
+                            PromptMode::GrammarAndWrongWords
+                        } else {
+                            PromptMode::GrammarOnly
+                        };
                         let llm_clone = Arc::clone(&llm);
                         let notify_clone = Arc::clone(&notify);
                         if thread::Builder::new()
@@ -439,6 +464,7 @@ fn hotkey_thread(
                                 run_fix_pipeline(
                                     binding,
                                     highlighted_only,
+                                    prompt_mode,
                                     llm_clone,
                                     notify_clone,
                                 );
@@ -499,6 +525,158 @@ fn wait_for_hotkey_release(binding: HotkeyBinding) {
     }
 }
 
+struct ClipboardSnapshot(*mut c_void);
+
+impl Drop for ClipboardSnapshot {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                macos_clipboard_snapshot_free(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
+    let ptr = unsafe { macos_clipboard_snapshot() };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ClipboardSnapshot(ptr))
+    }
+}
+
+fn restore_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> bool {
+    if snapshot.0.is_null() {
+        return false;
+    }
+    unsafe { macos_clipboard_restore(snapshot.0) }
+}
+
+fn read_clipboard_type_bytes(uti: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let cstr = CString::new(uti).ok()?;
+    let mut len: usize = 0;
+    let ptr = unsafe { macos_clipboard_read_type_bytes(cstr.as_ptr(), max_bytes, &mut len) };
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+    unsafe {
+        macos_free_bytes(ptr);
+    }
+    Some(bytes)
+}
+
+pub fn text_has_embedded_image_marker(text: &str) -> bool {
+    text.contains('\u{FFFC}')
+}
+
+pub fn html_fragment_contains_image(html: &str) -> bool {
+    let slice = if let (Some(start), Some(end)) = (
+        html.find("<!--StartFragment-->"),
+        html.find("<!--EndFragment-->"),
+    ) {
+        let content_start = start + "<!--StartFragment-->".len();
+        if content_start <= end {
+            &html[content_start..end]
+        } else {
+            html
+        }
+    } else {
+        html
+    };
+
+    let lower = slice.to_ascii_lowercase();
+    if lower.contains("data:image/") {
+        return true;
+    }
+
+    for tag in ["<img", "<picture", "<svg", "<v:imagedata", "<canvas"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(tag) {
+            let after_idx = search_from + rel + tag.len();
+            if let Some(next) = lower.as_bytes().get(after_idx) {
+                if matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+                    return true;
+                }
+            }
+            search_from = after_idx;
+        }
+    }
+
+    false
+}
+
+pub fn rtf_contains_image(rtf: &[u8]) -> bool {
+    const WORDS: &[&[u8]] = &[
+        b"pict",
+        b"shppict",
+        b"pngblip",
+        b"jpegblip",
+        b"dibitmap",
+        b"wmetafile",
+        b"emfblip",
+        b"macpict",
+        b"objdata",
+    ];
+
+    let mut i = 0usize;
+    while i < rtf.len() {
+        if rtf[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= rtf.len() {
+            break;
+        }
+        if rtf[i] == b'\\' {
+            i += 1;
+            continue;
+        }
+        let rest = &rtf[i..];
+        for word in WORDS {
+            if rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word) {
+                let next_is_alpha = rest
+                    .get(word.len())
+                    .is_some_and(|b| b.is_ascii_alphabetic());
+                if !next_is_alpha {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn captured_clipboard_contains_image(captured_text: &str) -> bool {
+    if text_has_embedded_image_marker(captured_text) {
+        return true;
+    }
+    let mut has_html = false;
+    if let Some(bytes) = read_clipboard_type_bytes("public.html", 16 * 1024 * 1024) {
+        has_html = true;
+        let html = String::from_utf8_lossy(&bytes);
+        if html_fragment_contains_image(html.trim_end_matches('\0')) {
+            return true;
+        }
+    }
+    let mut has_rtf = false;
+    if let Some(bytes) = read_clipboard_type_bytes("public.rtf", 16 * 1024 * 1024) {
+        has_rtf = true;
+        if rtf_contains_image(&bytes) {
+            return true;
+        }
+    }
+    if let Some(bytes) = read_clipboard_type_bytes("com.apple.webarchive", 16 * 1024 * 1024) {
+        if bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"image/")) {
+            return true;
+        }
+    }
+    unsafe { macos_clipboard_has_package_or_direct_image(!has_html && !has_rtf) }
+}
+
 fn read_clipboard_text() -> Option<String> {
     unsafe {
         let ptr = macos_clipboard_read_text();
@@ -539,9 +717,28 @@ fn poll_clipboard_change(seq_before: i64, max_wait_ms: u64) -> bool {
     false
 }
 
+fn dismiss_selection_and_restore(
+    same_app: bool,
+    fix_highlighted_only: bool,
+    prev_clipboard: Option<&ClipboardSnapshot>,
+) {
+    if !fix_highlighted_only && same_app {
+        unsafe { macos_tap_key(KVK_RIGHT_ARROW) };
+    }
+    if let Some(prev) = prev_clipboard {
+        let _ = restore_clipboard_snapshot(prev);
+    }
+}
+
+fn is_same_frontmost(pid_before: i32) -> bool {
+    let pid_after = unsafe { macos_frontmost_pid() };
+    pid_before != 0 && pid_before == pid_after
+}
+
 fn run_fix_pipeline(
     binding: HotkeyBinding,
     fix_highlighted_only: bool,
+    prompt_mode: PromptMode,
     llm: Arc<LlmHandle>,
     notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
 ) {
@@ -561,7 +758,7 @@ fn run_fix_pipeline(
     }
 
     let pid_before = unsafe { macos_frontmost_pid() };
-    let prev_clipboard = read_clipboard_text();
+    let prev_clipboard = snapshot_clipboard();
     let seq_before = unsafe { macos_clipboard_change_count() };
 
     let copied = if fix_highlighted_only {
@@ -598,10 +795,22 @@ fn run_fix_pipeline(
     }
 
     let captured = read_clipboard_text().unwrap_or_default();
+    if captured_clipboard_contains_image(&captured) {
+        dismiss_selection_and_restore(
+            is_same_frontmost(pid_before),
+            fix_highlighted_only,
+            prev_clipboard.as_ref(),
+        );
+        notify(HotkeyEvent::FixProtectedImages);
+        return;
+    }
+
     if captured.trim().is_empty() {
-        if let Some(prev) = prev_clipboard {
-            let _ = write_clipboard_text(&prev);
-        }
+        dismiss_selection_and_restore(
+            is_same_frontmost(pid_before),
+            fix_highlighted_only,
+            prev_clipboard.as_ref(),
+        );
         let msg = if fix_highlighted_only {
             "No highlighted text selected"
         } else {
@@ -613,18 +822,16 @@ fn run_fix_pipeline(
 
     notify(HotkeyEvent::FixingStarted);
 
-    match llm.fix_text(captured.clone()) {
+    match llm.fix_text_with_options(captured.clone(), prompt_mode, false, None) {
         Ok((fixed, elapsed_ms)) => {
-            let pid_after = unsafe { macos_frontmost_pid() };
-            let same_app = pid_before != 0 && pid_before == pid_after;
+            let same_app = is_same_frontmost(pid_before);
 
             if fixed == captured || fixed.trim().is_empty() {
-                if !fix_highlighted_only && same_app {
-                    unsafe { macos_tap_key(KVK_RIGHT_ARROW) };
-                }
-                if let Some(prev) = prev_clipboard {
-                    let _ = write_clipboard_text(&prev);
-                }
+                dismiss_selection_and_restore(
+                    same_app,
+                    fix_highlighted_only,
+                    prev_clipboard.as_ref(),
+                );
                 notify(HotkeyEvent::FixSucceeded {
                     elapsed_ms,
                     changed: false,
@@ -633,17 +840,21 @@ fn run_fix_pipeline(
             }
 
             if let Some(reason) = crate::llm::check_grammar_output_sanity(&captured, &fixed) {
-                if !fix_highlighted_only && same_app {
-                    unsafe { macos_tap_key(KVK_RIGHT_ARROW) };
-                }
-                if let Some(prev) = prev_clipboard {
-                    let _ = write_clipboard_text(&prev);
-                }
+                dismiss_selection_and_restore(
+                    same_app,
+                    fix_highlighted_only,
+                    prev_clipboard.as_ref(),
+                );
                 notify(HotkeyEvent::FixSkipped { elapsed_ms, reason });
                 return;
             }
 
             if let Err(err) = write_clipboard_text(&fixed) {
+                dismiss_selection_and_restore(
+                    same_app,
+                    fix_highlighted_only,
+                    prev_clipboard.as_ref(),
+                );
                 notify(HotkeyEvent::FixError(err.to_string()));
                 return;
             }
@@ -662,17 +873,17 @@ fn run_fix_pipeline(
                 changed: true,
             });
 
-            if let Some(prev) = prev_clipboard {
+            if let Some(prev) = &prev_clipboard {
                 thread::sleep(Duration::from_millis(250));
                 let seq_now = unsafe { macos_clipboard_change_count() };
                 if seq_now == seq_after_set {
-                    let _ = write_clipboard_text(&prev);
+                    let _ = restore_clipboard_snapshot(prev);
                 }
             }
         }
         Err(err) => {
-            if let Some(prev) = prev_clipboard {
-                let _ = write_clipboard_text(&prev);
+            if let Some(prev) = &prev_clipboard {
+                let _ = restore_clipboard_snapshot(prev);
             }
             notify(HotkeyEvent::FixError(err.to_string()));
         }
@@ -701,5 +912,50 @@ mod tests {
             }
         }
         assert!(count >= 60);
+    }
+
+    #[test]
+    fn detects_embedded_image_object_replacement_marker() {
+        assert!(!text_has_embedded_image_marker("plain text without images"));
+        assert!(text_has_embedded_image_marker("hello \u{FFFC} world"));
+    }
+
+    #[test]
+    fn detects_images_in_html_fragment_only_without_false_positives_on_escaped_code() {
+        let with_img =
+            "Version:0.9\r\n<!--StartFragment--><p>Hi <img src=\"cid:1\"></p><!--EndFragment-->";
+        assert!(html_fragment_contains_image(with_img));
+
+        let with_vml = "<!--StartFragment--><v:imagedata src=\"image001.png\"><!--EndFragment-->";
+        assert!(html_fragment_contains_image(with_vml));
+
+        let with_svg = "<!--StartFragment--><svg width=\"10\" height=\"10\"></svg><!--EndFragment-->";
+        assert!(html_fragment_contains_image(with_svg));
+
+        let with_picture =
+            "<!--StartFragment--><picture><source srcset=\"a.png\"></picture><!--EndFragment-->";
+        assert!(html_fragment_contains_image(with_picture));
+
+        let with_data_uri = "<!--StartFragment--><div style=\"background:url(data:image/png;base64,AA)\"></div><!--EndFragment-->";
+        assert!(html_fragment_contains_image(with_data_uri));
+
+        let escaped_code =
+            "<!--StartFragment--><pre>&lt;img src=\"foo.png\"&gt;</pre><!--EndFragment-->";
+        assert!(!html_fragment_contains_image(escaped_code));
+
+        let img_outside_fragment =
+            "<img src=\"header.png\"><!--StartFragment--><p>Just plain text</p><!--EndFragment-->";
+        assert!(!html_fragment_contains_image(img_outside_fragment));
+
+        let plain_html = "<!--StartFragment--><p>Hello <b>world</b></p><!--EndFragment-->";
+        assert!(!html_fragment_contains_image(plain_html));
+    }
+
+    #[test]
+    fn detects_images_in_rtf_and_ignores_escaped_backslashes() {
+        assert!(rtf_contains_image(br#"{\rtf1 Hello {\pict\pngblip 89504e47}}"#));
+        assert!(rtf_contains_image(br#"{\rtf1 {\shppict{\pict\jpegblip ffd8}}}"#));
+        assert!(!rtf_contains_image(br#"{\rtf1 Literal path C:\\pict\\file.txt}"#));
+        assert!(!rtf_contains_image(br#"{\rtf1 Normal \b bold \b0 text}"#));
     }
 }
