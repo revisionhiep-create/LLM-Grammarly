@@ -2,7 +2,7 @@
 
 A fast, local, private Windows & macOS grammar and spelling corrector written in Rust (`eframe`/`egui` + embedded `llama.cpp` with Vulkan GPU on Windows, Apple Metal GPU on macOS, and automatic CPU fallback on both).
 
-Use **Live Fix** to press a system-wide hotkey in any text field, switch to **Review Docs** to inspect and apply local AI fixes across `.txt`, `.md`, and `.docx` files with word diffs, formatting preservation, and automatic backups, or add custom terms to **Ignore Words** so usernames, slang, and jargon stay untouched — no cloud APIs, no Python runtime, and no external Ollama server required.
+Use **Live Fix** to press a system-wide hotkey in any text field (with automatic image protection and optional contextual wrong-word fixing), switch to **Review Docs** to inspect and apply local AI fixes across `.txt`, `.md`, and `.docx` files with word diffs, formatting preservation, and automatic backups, or add custom terms to **Ignore Words** so usernames, slang, and jargon stay untouched — no cloud APIs, no Python runtime, and no external Ollama server required.
 
 ---
 
@@ -74,19 +74,21 @@ No installation, Python, or external dependencies required — just download and
   - **macOS**: Compiles into a self-contained Universal `.app` (`LLM-Grammarly-macOS.dmg` supporting both Apple Silicon `arm64` and Intel `x86_64`) with `llama.cpp` and Apple Metal kernels (`GGML_METAL_EMBED_LIBRARY=ON`) embedded inside the binary, linking only macOS system frameworks.
 - **Default Uncensored Local Model**: Ships configured for `HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive` (`Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf`, ~2.52 GB) running in fast non-thinking mode (`<think>\n\n</think>\n\n`), preserving original meaning, tone, names, slang, profanity, and line breaks. Also supports custom GGUF models via embedded chat templates or ChatML fallback.
 - **Customizable System-Wide Hotkeys**:
-  - **Fix Text**: Defaults to **`F8`** on Windows and **`Ctrl + Shift + G`** on macOS; rebind live via **Change Hotkey** / **Reset** to any modifier combo (`Ctrl` / `Alt`/`Option` / `Shift` / `Cmd` + key) or standalone function key (`F1`–`F12`).
+  - **Fix Text**: Defaults to **`F8`** on Windows and **`Ctrl + Shift + G`** on macOS; rebind live via **Change Hotkey** / **Reset** to any modifier combo (`Ctrl` / `Alt`/`Option` / `Shift` / `Cmd` + key) or standalone function key (`F1`–`F12`), shown on tactile beveled keycaps.
   - **Optional Mode & Power Toggle Hotkeys**: Assign global hotkeys for **On / Off** and **Highlight mode** (`No hotkey set` by default; assignable via **Set Hotkey** / **Change Hotkey**, removable via **Clear**, and saved in `settings.json`).
-  - Waits for physical key/modifier release before copying (`Ctrl+A` → `Ctrl+C` on Windows, `Cmd+A` → `Cmd+C` on macOS, or copy-only in highlight mode), runs local LLM correction, pastes the result only if changed (or copies it to your clipboard with a notification if you switched windows/apps during inference), polls clipboard change sequences adaptively, and restores your previous clipboard text afterward.
-- **Full-Box Clickable On / Off & Highlighted-Only Switches**:
-  - Clean neutral UI featuring animated white (Off) / green (On) toggle pills where clicking anywhere inside the switch row toggles the setting.
+  - Waits for physical key/modifier release before copying (`Ctrl+A` → `Ctrl+C` on Windows, `Cmd+A` → `Cmd+C` on macOS, or copy-only in highlight mode), runs local LLM correction, pastes the result only if changed (or copies it to your clipboard with a notification if you switched windows/apps during inference), polls clipboard change sequences adaptively, and restores your previous clipboard contents (`ClipboardSnapshot` preserving text, images, screenshots, and rich formats up to 64 MiB).
+- **Live Fix Image Protection**:
+  - Before sending captured clipboard contents to the model or overwriting your selection, Live Fix checks for embedded or direct images (`\u{FFFC}` object-replacement markers, HTML `<img>`/`<picture>`/`<svg>`/`<v:imagedata>`/`<canvas>`/`data:image/`, RTF `\pict`/`\shppict` control words, file drops, macOS `com.apple.webarchive`/`rtfd`, and direct image clipboard formats).
+  - If an image is detected, Live Fix skips replacing the selection, deselects in select-all mode, restores your prior clipboard snapshot, and notifies you to highlight text only around the image.
+- **Switches, Wrong-Word Context Mode & Refreshed Desktop UI**:
+  - **Warm Editorial + Tactile Utility Interface**: Animated segmented tab bar (`Live Fix`, `Review Docs`, `Ignore Words`), status pill with ready glow and pulsing busy indicator, hairline-divided inline switch rows, terracotta primary CTAs and active chips, and synced native **Dark Mode** / **Light Mode** title bars (saved in `settings.json`, defaulting to **Dark Mode**).
   - **Turn On / Turn Off**: Turning **Off** unregisters the fix hotkey and unloads the model + KV cache to free GPU VRAM / system RAM immediately. Turning **On** loads the model, warms up GPU shaders (Vulkan on Windows, Apple Metal on macOS) or CPU inference, and activates the fix hotkey (optional **On / Off** and **Highlight mode** hotkeys stay active even while Off).
-  - **Fix highlighted text only**: Located directly beneath Turn On / Turn Off (defaults to **Off** and saved in `settings.json`). When **On**, skips `Ctrl+A` / `Cmd+A` so only your currently highlighted selection is corrected and replaced.
-- **Dark & Light Mode Switch**:
-  - Top-right sun (left / Light Mode) and moon (right / Dark Mode) pill switch next to the status badge. Defaults to **Dark Mode** on first launch, syncs the native Windows/macOS title bar appearance, and saves your preference in `settings.json`.
+  - **Fix highlighted text only**: Hairline-divided inline switch beneath Turn On / Turn Off (defaults to **Off** and saved in `settings.json`). When **On**, skips `Ctrl+A` / `Cmd+A` so only your currently highlighted selection is corrected and replaced.
+  - **Fix wrong words (context)**: Optional inline switch (defaults to **Off**, saved in `settings.json`) that catches muscle-memory wrong words and homophones (`form`/`from`, `quiet`/`quite`, `weather`/`whether`, etc.) and replaces them 1-for-1 using sentence context without rephrasing. Enabled for **GPU** (`4B`), **CPU Strong** (`2B`), and custom GGUF models, and automatically disabled on **CPU Weak** (`0.8B`).
 - **Review Docs Tab (`.txt`, `.md`, `.docx`)**:
-  - Switch between **Live Fix**, **Review Docs**, and **Ignore Words** directly beneath the top header bar.
+  - Switch between **Live Fix**, **Review Docs**, and **Ignore Words** via the segmented tab bar beneath the top header.
   - **File Loading**: Load `.txt`, `.md`, or `.docx` documents via drag-and-drop or the native **Browse File...** dialog.
-  - **Prompt Modes**: Choose **Spelling / Grammar Only** (strict typo, grammar, and punctuation fixes preserving wording and tone) or **Rewrite for Clarity** (improves flow, readability, and conciseness while keeping the original meaning).
+  - **Prompt Modes**: Choose **Grammar Only** (strict typo, grammar, and punctuation fixes preserving wording and tone), **Grammar + Wrong Words** (fixes muscle-memory wrong words and homophones in context without rephrasing; requires **GPU**, **CPU Strong**, or a custom model), or **Rewrite Clarity** (improves flow, readability, and conciseness while keeping the original meaning).
   - **Review Scopes & Auto-Load**: Run **One Batch at a Time** (~260 target / 350 max words per batch without splitting paragraphs) to inspect diffs batch by batch, or **Fix Whole File** to process all batches sequentially while auto-accepting normal edits and flagging any chunk whose character length changes by more than `±25%` (`> ±25%`) for manual review. If the model is **Off** when started, clicking the primary Run button automatically loads your cached model first.
   - **Format & Structure Preservation**: `.txt` and `.md` files preserve original `CRLF`/`LF` line endings, and Markdown skips YAML frontmatter, fenced code blocks, image lines, HTML comments, and thematic breaks verbatim. `.docx` files patch `word/document.xml` text runs in place via word-diff alignment so styles, bold/italic formatting, `<w:hyperlink>` / `<w:ins>` run boundaries, tables, Word fields, tracked deletions (`<w:del>`), and embedded media are preserved intact.
   - **Diff Viewer, Progress & Cancellation**: Inspect **Inline** diffs (or **Side-by-side** diffs on windows `>= 700 px` wide), accept/reject individual items or click **Accept All in Batch**, monitor live batch percentage on the reused progress bar + Windows taskbar / macOS Dock badge, and abort cleanly mid-chunk with **Cancel** without touching the source file.
@@ -102,8 +104,9 @@ No installation, Python, or external dependencies required — just download and
 - **Interactive Hugging Face GGUF Downloader**:
   - First-run and model-switching download panel showing progress percentage, transferred bytes, download speed (MB/s), and ETA.
   - Supports **Pause / Cancel Download** and **Resume** via `.gguf.part` partial files and HTTP `Range` requests, validates the `GGUF` magic header (`b"GGUF"`), automatically converts Hugging Face `/blob/` links to `/resolve/` URLs, and mirrors progress onto the Windows Taskbar button / macOS Dock badge.
-- **Configurable Model URL, Compute Mode & Storage Folder**:
+- **Configurable Model URL, Compute Mode & Collapsible Storage Card**:
   - Edit the Hugging Face GGUF download link directly or pick one of the preset buttons (**GPU** for 4B uncensored ~2.52 GB, **CPU Strong** for 2B uncensored ~1.21 GB, or **CPU Weak** for Qwen3.5-0.8B Q8_0 ~774 MB), switch **Compute** between **Auto** (Vulkan/Metal GPU with automatic CPU fallback) and **CPU Only**, and choose any **Model Storage Folder** via a native folder picker (**Browse...** / **Reset**). Defaults to the `.exe` folder on Windows and `~/Library/Application Support/LLM-Grammarly/Models` on macOS.
+  - Once your selected model is downloaded and active, **Model & Storage** collapses to a compact one-line summary (`Model · Compute · Size`) to keep the window clean, and automatically expands whenever a download, model switch, or compute reload is needed.
 - **Native Desktop Integration (Windows & macOS)**:
   - Procedurally rendered neutral keyboard icon embedded into Windows PE resources (`windows/assets/icon.ico`), macOS `.app` bundle icon (`AppIcon.icns`), window chrome, and tray / menu bar icons.
   - **Windows**: Taskbar Hover Toolbar (`ITaskbarList3`) with **Turn On / Turn Off** and **Quit** thumbnail buttons, System Tray icon, silent Windows notifications, and single-instance mutex.
@@ -119,18 +122,19 @@ No installation, Python, or external dependencies required — just download and
    - Click anywhere inside the top **Turn On / Turn Off** toggle box (or use the system tray / menu bar icon menu / Windows taskbar hover buttons) to load or unload the model from GPU VRAM / system RAM and enable or disable the global hotkey.
 2. **Fix Text Anywhere**:
    - Place your cursor in any text input and press your fix hotkey (default **`F8`** on Windows, **`Ctrl + Shift + G`** on macOS) to select and fix all text in place, or turn on **Fix highlighted text only** to skip `Ctrl+A`/`Cmd+A` and correct only highlighted text.
+   - Toggle **Fix wrong words (context)** when using **GPU**, **CPU Strong**, or a custom model if you want contextual replacement of muscle-memory wrong words and homophones. If your selection contains an embedded image, Live Fix skips overwriting it and keeps your clipboard intact — highlight text only to fix around images.
 3. **Pause, Resume, or Switch Models**:
    - You can click **Pause / Cancel Download** mid-download (keeping the `.gguf.part` file to resume later via **Resume Download** / **Resume Download & Turn On**) or click **Discard partial file**.
 4. **Customize Hotkeys, Model, or Storage Folder**:
    - **Hotkeys**: Click **Change Hotkey** on the fix row (or **Reset** to restore the platform default), and optionally click **Set Hotkey** / **Clear** on the **On / Off** and **Highlight mode** rows (`No hotkey set` by default).
-   - **Model URL & Compute**: Paste any Hugging Face `.gguf` URL (`/blob/` or `/resolve/`), or click **GPU** (4B uncensored, ~2.52 GB), **CPU Strong** (2B uncensored, ~1.21 GB), or **CPU Weak** (Qwen3.5-0.8B Q8_0, ~774 MB) to switch presets, then click **Download Model** / **Switch Model**. Use **Compute** (**Auto** / **CPU Only**) to force CPU inference or reload the active model.
+   - **Model & Storage**: Click the **Model & Storage** card header to expand or collapse model settings. Paste any Hugging Face `.gguf` URL (`/blob/` or `/resolve/`), or click **GPU** (4B uncensored, ~2.52 GB), **CPU Strong** (2B uncensored, ~1.21 GB), or **CPU Weak** (Qwen3.5-0.8B Q8_0, ~774 MB) to switch presets, then click **Download Model** / **Switch Model**. Use **Compute** (**Auto** / **CPU Only**) to force CPU inference or reload the active model.
    - **Model Folder**: Click **Browse...** to choose another storage folder or **Reset** to use the default folder again.
    - **Tray / Menu Bar Behavior**: Enable **Minimize to tray on close** / **Keep in menu bar on close** or click **Hide to Tray** / **Hide to Menu Bar** to keep the app running quietly in the background.
-   - **Notifications**: Toggle the **Notifications** checkbox in the footer to enable or disable silent OS notifications on **On / Off** and **Highlight mode** changes (enabled by default).
+   - **Notifications**: Toggle the **Notifications** checkbox in the footer to enable or disable silent OS notifications for **On / Off**, **Highlight mode**, protected-image warnings, and skipped-fix alerts (enabled by default).
    - **Settings File**: Saved automatically at `%APPDATA%\LLM Grammarly\config\settings.json` (Windows) or `~/Library/Application Support/LLM-Grammarly/settings.json` (macOS).
 5. **Review Documents (`Review Docs` tab)**:
    - Drag-and-drop a `.txt`, `.md`, or `.docx` file onto the window (or click **Browse File...**).
-   - Select **Prompt Mode** (**Spelling / Grammar Only** or **Rewrite for Clarity**) and **Review Scope** (**One Batch at a Time** or **Fix Whole File**).
+   - Select **Prompt Mode** (**Grammar Only**, **Grammar + Wrong Words**, or **Rewrite Clarity**) and **Review Scope** (**One Batch at a Time** or **Fix Whole File**).
    - Click **Review Current Batch** (or **Fix Whole File**) to start inference — click **Cancel** at any time to stop safely without editing the file on disk.
    - Review the **Inline** or **Side-by-side** diffs, check any `> ±25%` length-change badges, use **Prev** / **Next** between batches, and click **Accept**, **Reject**, or **Accept All in Batch**.
    - Click **Save (with Backup)** to back up the original and overwrite in place atomically, or **Save As...** to save a new copy in the same format.
@@ -145,14 +149,14 @@ No installation, Python, or external dependencies required — just download and
 
 - **Facebook `@` mentions / tags**: Full select-all replacement (`Ctrl + A` → paste) does not preserve Facebook tags in posts or comments. Facebook stores mentions as rich-text objects tied to hidden user IDs rather than plain `@username` text, so pasting plain text turns the tag into unlinked text that will not notify the person.
   - **Workaround**: Turn on **Fix highlighted text only** and highlight only the text *excluding* the blue tag, or fix your text first and add the `@` tag last.
-- **Other rich-text formatting (`Live Fix` tab)**: Because hotkey replacement pastes plain text via clipboard, rich formatting (such as bold/italic styling or masked hyperlinks) is stripped when replacing an entire field with **Live Fix**. Plain-text `@handle` mentions on platforms like Discord, X, and Bluesky still resolve normally when posted (on Discord, a pasted mention may look white in the compose box before sending, then turn blue and notify normally in chat). *(For Word documents, use the **Review Docs** tab to preserve `.docx` formatting in place.)*
+- **Other rich-text formatting & images (`Live Fix` tab)**: Embedded or copied images are protected automatically (Live Fix skips selections containing images and notifies you to highlight text only). For plain-text regions, hotkey replacement pastes via clipboard, so rich formatting (such as bold/italic styling or masked hyperlinks) is stripped when replacing formatted text. Plain-text `@handle` mentions on platforms like Discord, X, and Bluesky still resolve normally when posted (on Discord, a pasted mention may look white in the compose box before sending, then turn blue and notify normally in chat). *(For Word documents, use the **Review Docs** tab to preserve `.docx` formatting in place.)*
 - **Document review format scope (`Review Docs` tab)**: Supports `.txt`, `.md`, and `.docx` files (`.pdf` is not supported). `.docx` patching edits body and table paragraphs in `word/document.xml` while leaving Word fields (`fldSimple`/`fldChar`), tracked deletions (`<w:del>`/`<w:delText>`), headers/footers, and embedded assets untouched.
 
 ---
 
 ## CLI Self-Test
 
-You can verify model caching/downloading, Vulkan GPU / CPU execution, warmup, inference latency, uncensored output, multiline preservation, and clean memory unloading from a terminal:
+You can verify model caching/downloading, Vulkan GPU / CPU execution, warmup, inference latency, uncensored output, multiline preservation, contextual wrong-word fixing (`gpu`, `cpu-strong`, and custom models; gated on `cpu-weak`), prompt-injection resistance, and clean memory unloading from a terminal:
 
 ```powershell
 .\LLM-Grammarly.exe --self-test
@@ -196,11 +200,11 @@ LLM-Grammarly/
 │       ├── doc_review.rs             # Document loader (.txt/.md/.docx), batcher, word diffing, review worker
 │       ├── docx.rs                   # Formatting-preserving word/document.xml parser, patcher, ZIP validator
 │       ├── backup.rs                 # Windows backup engine, file-lock pre-check, managed pruning, ReplaceFileW save
-│       ├── widgets.rs                # Theme palette, custom toggle pills, progress bar, formatting helpers
+│       ├── widgets.rs                # Warm editorial palette, segmented tabs, status pill, switch rows, beveled keycaps
 │       ├── config.rs                 # settings.json persistence, HF URL normalization, hotkey/window/compute/backup/ignore-word config
 │       ├── downloader.rs             # Streaming GGUF downloader with HTTP Range resume & magic validation
-│       ├── hotkey.rs                 # Win32 RegisterHotKey loop, SendInput copy/paste, clipboard restore
-│       ├── llm.rs                    # Embedded llama-cpp-2 worker (Grammar/Rewrite prompts, Vulkan/CPU fallback)
+│       ├── hotkey.rs                 # Win32 RegisterHotKey loop, SendInput copy/paste, image protection & clipboard snapshot restore
+│       ├── llm.rs                    # Embedded llama-cpp-2 worker (Grammar, Wrong-Word & Rewrite prompts, Vulkan/CPU fallback)
 │       ├── taskbar.rs                # Win32 ITaskbarList3, tray icon/notifications, file/folder dialogs, monitor clamping
 │       ├── icon.rs                   # Converts rendered RGBA icon buffers to egui/tray/Win32 HICON formats
 │       ├── icon_render.rs            # Pure-Rust anti-aliased procedural icon renderer shared with build.rs
@@ -210,18 +214,18 @@ LLM-Grammarly/
     ├── Cargo.lock                    # Locked macOS dependency graph
     ├── build.rs                      # Compiles macos_bridge.m, links Apple frameworks, generates .iconset PNGs
     └── src/
-        ├── macos_bridge.m            # Objective-C ARC bridge (Carbon hotkeys, CGEvent, NSPasteboard, NSStatusItem, NSOpenPanel)
+        ├── macos_bridge.m            # Objective-C ARC bridge (Carbon hotkeys, CGEvent, NSPasteboard snapshot/restore, NSStatusItem, NSOpenPanel)
         ├── main.rs                   # flock single-instance guard, --version, --self-test, eframe entrypoint
         ├── app.rs                    # egui three-tab UI (Live Fix, Review Docs & Ignore Words), Accessibility prompt banner & Menu Bar controls
         ├── controller.rs             # AppPhase state machine and background worker coordination
         ├── doc_review.rs             # Document loader (.txt/.md/.docx), batcher, word diffing, review worker
         ├── docx.rs                   # Formatting-preserving word/document.xml parser, patcher, ZIP validator
         ├── backup.rs                 # macOS backup engine, flock / Word lock pre-check, atomic rename save
-        ├── widgets.rs                # Theme palette, custom toggle pills, progress bar, formatting helpers
+        ├── widgets.rs                # Warm editorial palette, segmented tabs, status pill, switch rows, beveled keycaps
         ├── config.rs                 # ~/Library/Application Support/LLM-Grammarly settings, models, backups & ignore-word config
         ├── downloader.rs             # Streaming GGUF downloader with HTTP Range resume & magic validation
-        ├── hotkey.rs                 # Carbon global hotkey controller, CGEvent Cmd+A/C/V & NSPasteboard restore
-        ├── llm.rs                    # Embedded llama-cpp-2 worker (Apple Metal GPU / CPU fallback)
+        ├── hotkey.rs                 # Carbon global hotkey controller, CGEvent Cmd+A/C/V, image protection & snapshot restore
+        ├── llm.rs                    # Embedded llama-cpp-2 worker (Grammar, Wrong-Word & Rewrite prompts, Apple Metal / CPU fallback)
         ├── taskbar.rs                # NSStatusItem Menu Bar, Dock progress badge, notifications & native Cocoa panels
         ├── icon.rs                   # Converts rendered RGBA icon buffers to egui ViewportIcon
         ├── icon_render.rs            # Pure-Rust anti-aliased procedural icon renderer shared with build.rs
