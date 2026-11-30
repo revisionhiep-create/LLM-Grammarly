@@ -92,7 +92,7 @@ No installation, Python, or external dependencies required — just download and
 - **Review Docs Tab (`.txt`, `.md`, `.docx`)**:
   - Switch between **Live Fix**, **Review Docs**, and **Ignore Words** via the segmented tab bar beneath the top header.
   - **File Loading**: Load `.txt`, `.md`, or `.docx` documents via drag-and-drop or the native **Browse File...** dialog.
-  - **Prompt Modes**: Choose **Grammar Only** (strict typo, grammar, and punctuation fixes preserving wording and tone), **Grammar + Wrong Words** (fixes muscle-memory wrong words and homophones in context without rephrasing; requires **GPU**, **CPU Strong**, or a custom model), or **Rewrite Clarity** (improves flow, readability, and conciseness while keeping the original meaning).
+  - **Prompt Modes**: Choose **Grammar Only** (strict typo, grammar, and punctuation fixes preserving wording and tone), **Grammar + Wrong Words** (fixes muscle-memory wrong words and homophones in context without rephrasing; requires **GPU**, **CPU Strong**, or a custom model), or **Rewrite Clarity** (improves flow, readability, and conciseness while keeping the original meaning; also requires **GPU**, **CPU Strong**, or a custom model — disabled on **CPU Weak** `0.8B`).
   - **Review Scopes & Auto-Load**: Run **One Batch at a Time** (~260 target / 350 max words per batch without splitting paragraphs) to inspect diffs batch by batch, or **Fix Whole File** to process all batches sequentially while auto-accepting normal edits and flagging any chunk whose character length changes by more than `±25%` (`> ±25%`) for manual review. If the model is **Off** when started, clicking the primary Run button automatically loads your cached model first.
   - **Format & Structure Preservation**: `.txt` and `.md` files preserve original `CRLF`/`LF` line endings, and Markdown skips YAML frontmatter, fenced code blocks, image lines, HTML comments, and thematic breaks verbatim. `.docx` files patch `word/document.xml` text runs in place via word-diff alignment so styles, bold/italic formatting, `<w:hyperlink>` / `<w:ins>` run boundaries, tables, Word fields, tracked deletions (`<w:del>`), and embedded media are preserved intact.
   - **Diff Viewer, Progress & Cancellation**: Inspect **Inline** diffs (or **Side-by-side** diffs on windows `>= 700 px` wide), accept/reject individual items or click **Accept All in Batch**, monitor live batch percentage on the reused progress bar + Windows taskbar / macOS Dock badge, and abort cleanly mid-chunk with **Cancel** without touching the source file.
@@ -160,7 +160,7 @@ No installation, Python, or external dependencies required — just download and
 
 ## CLI Self-Test
 
-You can verify model caching/downloading, Vulkan GPU / CPU execution, warmup, inference latency, uncensored output, multiline preservation, contextual wrong-word fixing (`gpu`, `cpu-strong`, and custom models; gated on `cpu-weak`), prompt-injection resistance, and clean memory unloading from a terminal:
+You can verify model caching/downloading, Vulkan GPU / CPU execution, warmup, inference latency, uncensored output, multiline preservation, Rewrite Clarity (`gpu`, `cpu-strong`, and custom models; gated on `cpu-weak`), contextual wrong-word fixing (`gpu`, `cpu-strong`, and custom models; gated on `cpu-weak`), Ignore Words protection, prompt-injection resistance, and clean memory unloading from a terminal:
 
 ```powershell
 .\LLM-Grammarly.exe --self-test

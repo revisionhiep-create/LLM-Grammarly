@@ -13,10 +13,11 @@ use crate::backup::{
 };
 use crate::config::{
     default_backup_dir, default_model_dir, display_model_name, effective_model_dir,
-    ignore_word_collides, load_config, local_model_path, model_path_supports_wrong_word_fix,
-    normalize_ignore_words, normalize_model_url, partial_download_path, preset_for_url,
-    save_config, supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry,
-    WindowState, MODEL_PRESETS,
+    ignore_word_collides, load_config, local_model_path, model_path_supports_rewrite_clarity,
+    model_path_supports_wrong_word_fix, normalize_ignore_words, normalize_model_url,
+    partial_download_path, preset_for_url, save_config, supports_rewrite_clarity,
+    supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState,
+    MODEL_PRESETS,
 };
 use crate::controller::{controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, SharedState};
 use crate::doc_review::{
@@ -834,21 +835,28 @@ impl KeyboardLlmApp {
         let (tx, rx) = mpsc::channel();
         let preserve_markdown = doc.format == DocFormat::Markdown;
         let auto_accept_unflagged = scope == ReviewScope::WholeFile;
-        let active_supports_wrong = {
+        let (active_supports_wrong, active_supports_rewrite) = {
             let s = self.state.lock().unwrap();
-            s.active_model_path
+            let wrong = s
+                .active_model_path
                 .as_deref()
                 .map(model_path_supports_wrong_word_fix)
                 .unwrap_or_else(|| {
                     supports_wrong_word_fix(normalize_model_url(&self.url_input).ok().as_deref())
-                })
+                });
+            let rewrite = s
+                .active_model_path
+                .as_deref()
+                .map(model_path_supports_rewrite_clarity)
+                .unwrap_or_else(|| {
+                    supports_rewrite_clarity(normalize_model_url(&self.url_input).ok().as_deref())
+                });
+            (wrong, rewrite)
         };
-        let effective_mode = if !active_supports_wrong
-            && self.doc_state.prompt_mode == PromptMode::GrammarAndWrongWords
-        {
-            PromptMode::GrammarOnly
-        } else {
-            self.doc_state.prompt_mode
+        let effective_mode = match self.doc_state.prompt_mode {
+            PromptMode::GrammarAndWrongWords if !active_supports_wrong => PromptMode::GrammarOnly,
+            PromptMode::RewriteClarity if !active_supports_rewrite => PromptMode::GrammarOnly,
+            other => other,
         };
 
         match spawn_review_worker(
@@ -1087,8 +1095,8 @@ impl KeyboardLlmApp {
                                     item.length_delta_pct = delta;
                                     item.error = None;
                                     let sanity_flagged = changed
-                                        && self.doc_state.active_run_prompt_mode.uses_grammar_sanity_check()
-                                        && crate::llm::check_grammar_output_sanity(
+                                        && crate::llm::check_output_sanity(
+                                            self.doc_state.active_run_prompt_mode,
                                             &item.original,
                                             &fixed,
                                         )
@@ -1174,6 +1182,7 @@ impl KeyboardLlmApp {
         phase: &AppPhase,
         preview_cached: bool,
         model_supports_wrong_words: bool,
+        model_supports_rewrite_clarity: bool,
     ) {
         let model_busy = matches!(
             phase,
@@ -1308,21 +1317,23 @@ impl KeyboardLlmApp {
                         });
 
                     // Prompt Mode selector
-                    let effective_doc_mode = if !model_supports_wrong_words
-                        && self.doc_state.prompt_mode == PromptMode::GrammarAndWrongWords
-                    {
-                        PromptMode::GrammarOnly
-                    } else {
-                        self.doc_state.prompt_mode
+                    let effective_doc_mode = match self.doc_state.prompt_mode {
+                        PromptMode::GrammarAndWrongWords if !model_supports_wrong_words => {
+                            PromptMode::GrammarOnly
+                        }
+                        PromptMode::RewriteClarity if !model_supports_rewrite_clarity => {
+                            PromptMode::GrammarOnly
+                        }
+                        other => other,
                     };
                     ui.horizontal(|ui| {
                         ui.label(text_semibold("Prompt Mode", 13.0, theme.text_primary));
-                        if !model_supports_wrong_words {
+                        if !model_supports_wrong_words || !model_supports_rewrite_clarity {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(text_regular(
-                                        "Wrong-word fix requires GPU / CPU Strong",
+                                        "CPU Weak supports Grammar Only",
                                         11.0,
                                         theme.text_muted,
                                     ));
@@ -1364,15 +1375,21 @@ impl KeyboardLlmApp {
                         {
                             self.doc_state.prompt_mode = PromptMode::GrammarAndWrongWords;
                         }
+                        let rewrite_hover = if model_supports_rewrite_clarity {
+                            "Rewrite text for clarity, flow, and conciseness while keeping the original meaning"
+                        } else {
+                            "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
+                        };
                         if chip_button(
                             ui,
                             theme,
                             "Rewrite Clarity",
                             effective_doc_mode == PromptMode::RewriteClarity,
-                            !running,
+                            !running && model_supports_rewrite_clarity,
                             egui::vec2(110.0, 26.0),
                             12.0,
                         )
+                        .on_hover_text(rewrite_hover)
                         .clicked()
                         {
                             self.doc_state.prompt_mode = PromptMode::RewriteClarity;
@@ -2778,6 +2795,13 @@ impl eframe::App for KeyboardLlmApp {
         } else {
             supports_wrong_word_fix(normalized_preview.as_deref())
         };
+        let model_supports_rewrite_clarity = if is_on {
+            active_model_path
+                .as_deref()
+                .map_or(true, model_path_supports_rewrite_clarity)
+        } else {
+            supports_rewrite_clarity(normalized_preview.as_deref())
+        };
 
         if self.config.dark_mode != self.applied_dark_mode {
             apply_theme_visuals(ctx, self.config.dark_mode);
@@ -3657,6 +3681,7 @@ impl eframe::App for KeyboardLlmApp {
                             &phase,
                             cached_size.is_some(),
                             model_supports_wrong_words,
+                            model_supports_rewrite_clarity,
                         );
                     }
                     ActiveTab::IgnoreWords => {

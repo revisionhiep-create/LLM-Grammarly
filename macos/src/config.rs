@@ -76,6 +76,18 @@ pub fn model_path_supports_wrong_word_fix(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
+pub fn supports_rewrite_clarity(normalized_url: Option<&str>) -> bool {
+    normalized_url != Some(CPU_WEAK_MODEL_URL)
+}
+
+pub fn model_path_supports_rewrite_clarity(path: &Path) -> bool {
+    let weak_name = display_model_name(CPU_WEAK_MODEL_URL);
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(|name| !name.eq_ignore_ascii_case(&weak_name))
+        .unwrap_or(true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBinding {
     pub ctrl: bool,
@@ -848,6 +860,30 @@ mod tests {
             "/Models/Qwen3.5-0.8B-Q8_0.gguf"
         )));
         assert!(model_path_supports_wrong_word_fix(Path::new(
+            "/Models/custom.gguf"
+        )));
+    }
+
+    #[test]
+    fn rewrite_clarity_gates_cpu_weak() {
+        assert!(supports_rewrite_clarity(Some(DEFAULT_MODEL_URL)));
+        assert!(supports_rewrite_clarity(Some(CPU_STRONG_MODEL_URL)));
+        assert!(!supports_rewrite_clarity(Some(CPU_WEAK_MODEL_URL)));
+        assert!(supports_rewrite_clarity(Some(
+            "https://huggingface.co/custom/model/resolve/main/custom.gguf"
+        )));
+        assert!(supports_rewrite_clarity(None));
+
+        assert!(model_path_supports_rewrite_clarity(Path::new(
+            "/Models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        )));
+        assert!(model_path_supports_rewrite_clarity(Path::new(
+            "/Models/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+        )));
+        assert!(!model_path_supports_rewrite_clarity(Path::new(
+            "/Models/Qwen3.5-0.8B-Q8_0.gguf"
+        )));
+        assert!(model_path_supports_rewrite_clarity(Path::new(
             "/Models/custom.gguf"
         )));
     }

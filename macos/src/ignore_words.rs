@@ -1,4 +1,5 @@
 use crate::config::IgnoreWordEntry;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtectedSpan {
@@ -209,6 +210,92 @@ fn tokenize_plain(s: &str) -> Vec<OutToken<'_>> {
     out
 }
 
+fn tokenize_output_preserving_protected<'a>(
+    s: &'a str,
+    protected_texts: &[&str],
+) -> Vec<OutToken<'a>> {
+    if protected_texts.is_empty() {
+        return tokenize_plain(s);
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let bytes = s.as_bytes();
+    while pos < bytes.len() {
+        let rest = &s[pos..];
+        let mut matched_term: Option<&str> = None;
+        for &term in protected_texts {
+            if !rest.starts_with(term) {
+                continue;
+            }
+            let first_is_word = term.chars().next().is_some_and(is_word_char);
+            let last_is_word = term.chars().next_back().is_some_and(is_word_char);
+            let left_ok = !first_is_word
+                || pos == 0
+                || !s[..pos].chars().next_back().is_some_and(is_word_char);
+            let end = pos + term.len();
+            let right_ok = !last_is_word
+                || end == s.len()
+                || !s[end..].chars().next().is_some_and(is_word_char);
+            if left_ok && right_ok {
+                matched_term = Some(term);
+                break;
+            }
+        }
+
+        if let Some(term) = matched_term {
+            let end = pos + term.len();
+            out.push(OutToken {
+                text: &s[pos..end],
+                kind: TokKind::Word,
+            });
+            pos = end;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        if ch.is_whitespace() {
+            let mut end = pos + ch.len_utf8();
+            while end < s.len() {
+                let next_c = s[end..].chars().next().unwrap();
+                if next_c.is_whitespace() {
+                    end += next_c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(OutToken {
+                text: &s[pos..end],
+                kind: TokKind::Whitespace,
+            });
+            pos = end;
+        } else if is_word_char(ch) {
+            let mut end = pos + ch.len_utf8();
+            while end < s.len() {
+                let next_c = s[end..].chars().next().unwrap();
+                if is_word_char(next_c) {
+                    end += next_c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(OutToken {
+                text: &s[pos..end],
+                kind: TokKind::Word,
+            });
+            pos = end;
+        } else {
+            let end = pos + ch.len_utf8();
+            out.push(OutToken {
+                text: &s[pos..end],
+                kind: TokKind::Punct,
+            });
+            pos = end;
+        }
+    }
+    out
+}
+
 fn tokenize_with_protected<'a>(s: &'a str, spans: &[ProtectedSpan]) -> Vec<OrigToken<'a>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -302,7 +389,24 @@ fn is_joinable_punct(tok: &str) -> bool {
     matches!(tok, "'" | "’" | "-" | "." | "_" | "/")
 }
 
-fn restore_gap(orig_gap: &[OrigToken<'_>], out_gap: &[OutToken<'_>], result: &mut String) {
+fn consume_moved_verbatim(moved_verbatim_out: &mut HashMap<&str, usize>, text: &str) -> bool {
+    moved_verbatim_out.get_mut(text).is_some_and(|cnt| {
+        if *cnt > 0 {
+            *cnt -= 1;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn restore_gap(
+    orig_gap: &[OrigToken<'_>],
+    out_gap: &[OutToken<'_>],
+    seen_protected: &HashSet<&str>,
+    moved_verbatim_out: &mut HashMap<&str, usize>,
+    result: &mut String,
+) {
     let protected_indices: Vec<usize> = orig_gap
         .iter()
         .enumerate()
@@ -335,15 +439,35 @@ fn restore_gap(orig_gap: &[OrigToken<'_>], out_gap: &[OutToken<'_>], result: &mu
     {
         let prot_text = orig_gap[protected_indices[0]].text;
         if let Some(&w_idx) = out_word_positions.first() {
-            for tok in &out_gap[..w_idx] {
-                result.push_str(tok.text);
-            }
-            result.push_str(prot_text);
-            for tok in &out_gap[w_idx + 1..] {
-                result.push_str(tok.text);
+            if out_gap[w_idx].text == prot_text
+                || consume_moved_verbatim(moved_verbatim_out, prot_text)
+            {
+                for tok in out_gap {
+                    result.push_str(tok.text);
+                }
+            } else if seen_protected.contains(out_gap[w_idx].text) {
+                for tok in out_gap {
+                    result.push_str(tok.text);
+                }
+                let need_space = result.chars().next_back().is_some_and(is_word_char)
+                    && prot_text.chars().next().is_some_and(is_word_char);
+                if need_space {
+                    result.push(' ');
+                }
+                result.push_str(prot_text);
+            } else {
+                for tok in &out_gap[..w_idx] {
+                    result.push_str(tok.text);
+                }
+                result.push_str(prot_text);
+                for tok in &out_gap[w_idx + 1..] {
+                    result.push_str(tok.text);
+                }
             }
         } else {
-            result.push_str(prot_text);
+            if !consume_moved_verbatim(moved_verbatim_out, prot_text) {
+                result.push_str(prot_text);
+            }
             for tok in out_gap {
                 result.push_str(tok.text);
             }
@@ -354,11 +478,11 @@ fn restore_gap(orig_gap: &[OrigToken<'_>], out_gap: &[OutToken<'_>], result: &mu
     let mut out_parts: Vec<String> = out_gap.iter().map(|t| t.text.to_string()).collect();
     let mut used = vec![false; out_gap.len()];
     let mut unplaced: Vec<&str> = Vec::new();
+    let mut remaining_protected: Vec<usize> = Vec::new();
 
+    // Pass 1: Lock in all exact verbatim protected matches first before fuzzy matching.
     for &orig_idx in &protected_indices {
         let prot_text = orig_gap[orig_idx].text;
-
-        // 1. If the exact protected text already exists verbatim in an unused span, lock it in.
         let mut exact_span: Option<(usize, usize)> = None;
         'outer: for a in 0..out_gap.len() {
             if used[a] {
@@ -383,10 +507,27 @@ fn restore_gap(orig_gap: &[OrigToken<'_>], out_gap: &[OutToken<'_>], result: &mu
             for flag in &mut used[a..=b] {
                 *flag = true;
             }
+        } else {
+            remaining_protected.push(orig_idx);
+        }
+    }
+
+    // Reserve any remaining verbatim protected tokens so fuzzy/positional replacement
+    // never overwrites another protected term that moved into this gap.
+    for (idx, tok) in out_gap.iter().enumerate() {
+        if !used[idx] && seen_protected.contains(tok.text) {
+            used[idx] = true;
+        }
+    }
+
+    // Pass 2: Restore any missing protected terms in this gap unless preserved verbatim elsewhere.
+    for orig_idx in remaining_protected {
+        let prot_text = orig_gap[orig_idx].text;
+        if consume_moved_verbatim(moved_verbatim_out, prot_text) {
             continue;
         }
 
-        // 2. Score single and joinable multi-token word candidates in out_gap.
+        // Score single and joinable multi-token word candidates in out_gap.
         let prot_has_ws = prot_text.chars().any(char::is_whitespace);
         let mut best: Option<(f32, usize, usize)> = None;
 
@@ -467,6 +608,11 @@ fn restore_gap(orig_gap: &[OrigToken<'_>], out_gap: &[OutToken<'_>], result: &mu
         result.push_str(&part);
     }
     for term in unplaced {
+        let need_space = result.chars().next_back().is_some_and(is_word_char)
+            && term.chars().next().is_some_and(is_word_char);
+        if need_space {
+            result.push(' ');
+        }
         result.push_str(term);
     }
 }
@@ -480,8 +626,16 @@ pub fn restore_protected_spans(
         return llm_output.to_string();
     }
 
+    let mut seen_protected = HashSet::new();
+    let mut protected_texts: Vec<&str> = spans
+        .iter()
+        .map(|sp| &original[sp.start..sp.end])
+        .filter(|slice| !slice.is_empty() && seen_protected.insert(*slice))
+        .collect();
+    protected_texts.sort_by(|a, b| b.len().cmp(&a.len()));
+
     let orig = tokenize_with_protected(original, spans);
-    let out = tokenize_plain(llm_output);
+    let out = tokenize_output_preserving_protected(llm_output, &protected_texts);
     let m = orig.len();
     let n = out.len();
 
@@ -532,17 +686,53 @@ pub fn restore_protected_spans(
         }
     }
 
-    let mut result = String::with_capacity(llm_output.len() + 16);
+    let mut gaps: Vec<(usize, usize, usize, usize, Option<usize>)> =
+        Vec::with_capacity(aligned.len() + 1);
     let mut oi_start = 0usize;
     let mut oj_start = 0usize;
-
     for (oi, oj) in aligned {
-        restore_gap(&orig[oi_start..oi], &out[oj_start..oj], &mut result);
-        result.push_str(out[oj].text);
+        gaps.push((oi_start, oi, oj_start, oj, Some(oj)));
         oi_start = oi + 1;
         oj_start = oj + 1;
     }
-    restore_gap(&orig[oi_start..], &out[oj_start..], &mut result);
+    gaps.push((oi_start, m, oj_start, n, None));
+
+    let mut moved_verbatim_out: HashMap<&str, usize> = HashMap::new();
+    for &(oi_s, oi_e, oj_s, oj_e, _) in &gaps {
+        let mut orig_counts: HashMap<&str, usize> = HashMap::new();
+        for tok in &orig[oi_s..oi_e] {
+            if tok.protected {
+                *orig_counts.entry(tok.text).or_insert(0) += 1;
+            }
+        }
+        let mut out_counts: HashMap<&str, usize> = HashMap::new();
+        for tok in &out[oj_s..oj_e] {
+            if seen_protected.contains(tok.text) {
+                *out_counts.entry(tok.text).or_insert(0) += 1;
+            }
+        }
+        for (term, out_cnt) in out_counts {
+            let orig_cnt = orig_counts.get(term).copied().unwrap_or(0);
+            let excess = out_cnt.saturating_sub(orig_cnt);
+            if excess > 0 {
+                *moved_verbatim_out.entry(term).or_insert(0) += excess;
+            }
+        }
+    }
+
+    let mut result = String::with_capacity(llm_output.len() + 16);
+    for (oi_s, oi_e, oj_s, oj_e, aligned_out_idx) in gaps {
+        restore_gap(
+            &orig[oi_s..oi_e],
+            &out[oj_s..oj_e],
+            &seen_protected,
+            &mut moved_verbatim_out,
+            &mut result,
+        );
+        if let Some(oj) = aligned_out_idx {
+            result.push_str(out[oj].text);
+        }
+    }
 
     result
 }
@@ -705,5 +895,58 @@ mod tests {
         let hint = format_prompt_hint(&["shadowfox", "corpa"]).unwrap();
         assert!(hint.contains("\"shadowfox\""));
         assert!(hint.contains("\"corpa\""));
+    }
+
+    #[test]
+    fn multi_word_protected_phrase_is_never_duplicated_on_rewrite() {
+        let entries = [
+            entry("shadowfox", false, false),
+            entry("Corpa Inc", false, false),
+            entry("Liddo", false, true),
+        ];
+        let orig = "Basically what I am trying to say is that shadowfox and Corpa Inc really need to be going ahead and fixing the Liddobot server issue as soon as they possibly can.";
+        let llm_out = "Basically, shadowfox and Corpa Inc need to fix the Liddobot server issue as soon as possible.";
+        assert_eq!(apply_protect(orig, llm_out, &entries), llm_out);
+    }
+
+    #[test]
+    fn reordered_protected_terms_are_not_duplicated() {
+        let entries = [
+            entry("Liddo", false, true),
+            entry("gemgem", false, true),
+            entry("Corpa Inc", false, false),
+        ];
+        let orig = "In order to make sure that Liddo is happy, send gemgem the report from Corpa Inc.";
+        let llm_out = "Send gemgem the report from Corpa Inc to keep Liddo happy.";
+        assert_eq!(apply_protect(orig, llm_out, &entries), llm_out);
+    }
+
+    #[test]
+    fn swapped_and_reordered_protected_terms_never_erase_or_duplicate() {
+        let entries = [
+            entry("shadowfox", false, false),
+            entry("Liddo", false, false),
+        ];
+        assert_eq!(
+            apply_protect(
+                "shadowfox met Liddo",
+                "Liddo met him (shadowfox)",
+                &entries
+            ),
+            "Liddo met him (shadowfox)"
+        );
+        assert_eq!(
+            apply_protect("shadowfox fixed it", "He fixed it, shadowfox", &entries),
+            "He fixed it, shadowfox"
+        );
+    }
+
+    #[test]
+    fn repeated_protected_term_dropped_once_is_still_restored() {
+        let entries = [entry("Corpa Inc", false, false)];
+        let orig = "Corpa Inc met Bob and Corpa Inc left";
+        let llm_out = "Bob met and Corpa Inc left";
+        let restored = apply_protect(orig, llm_out, &entries);
+        assert_eq!(restored.matches("Corpa Inc").count(), 2);
     }
 }

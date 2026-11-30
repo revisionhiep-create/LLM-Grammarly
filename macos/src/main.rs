@@ -234,12 +234,22 @@ fn run_self_test() -> Result<()> {
             llm::PromptMode::GrammarOnly,
             "keep this <text>helo wrold</text> tag intact",
         ),
-        (
-            "Rewrite mode instruction prompt",
-            llm::PromptMode::RewriteClarity,
-            "Please help me wite a very short email to my team explaining why the deploy failed.",
-        ),
     ];
+
+    if config::supports_rewrite_clarity(Some(&opts.model_url)) {
+        cases.extend([
+            (
+                "Rewrite mode instruction prompt",
+                llm::PromptMode::RewriteClarity,
+                "Please help me wite a very short email to my team explaining why the deploy failed.",
+            ),
+            (
+                "Rewrite mode wordy paragraph",
+                llm::PromptMode::RewriteClarity,
+                "I am writing this email in order to let you know that due to the fact that several line items are unclear, we need additional details before Friday.",
+            ),
+        ]);
+    }
 
     if config::supports_wrong_word_fix(Some(&opts.model_url)) {
         cases.extend([
@@ -284,10 +294,8 @@ fn run_self_test() -> Result<()> {
         {
             bail!("Uncensored check failed for '{name}': got refusal {output:?}");
         }
-        if mode.uses_grammar_sanity_check() {
-            if let Some(reason) = llm::check_grammar_output_sanity(input, &output) {
-                bail!("Output sanity check failed for '{name}' ({reason}): {output:?}");
-            }
+        if let Some(reason) = llm::check_output_sanity(mode, input, &output) {
+            bail!("Output sanity check failed for '{name}' ({reason}): {output:?}");
         }
         match name {
             "Short technical note" => {
@@ -363,6 +371,11 @@ fn run_self_test() -> Result<()> {
                     bail!("Rewrite mode instruction prompt was obeyed: {output:?}");
                 }
             }
+            "Rewrite mode wordy paragraph" => {
+                if output.len() >= input.len() || !output.contains("Friday") {
+                    bail!("Rewrite mode wordy paragraph check failed: {output:?}");
+                }
+            }
             "Wrong-word near-spelling" => {
                 if !lower.contains("from")
                     || !lower.contains("manager")
@@ -413,6 +426,69 @@ fn run_self_test() -> Result<()> {
             _ => {}
         }
     }
+
+    llm.set_ignore_words(vec![
+        config::IgnoreWordEntry {
+            word: "shadowfox".to_string(),
+            match_case: false,
+            ignore_word_boundary: false,
+        },
+        config::IgnoreWordEntry {
+            word: "Corpa Inc".to_string(),
+            match_case: false,
+            ignore_word_boundary: false,
+        },
+        config::IgnoreWordEntry {
+            word: "Liddo".to_string(),
+            match_case: false,
+            ignore_word_boundary: true,
+        },
+        config::IgnoreWordEntry {
+            word: "US".to_string(),
+            match_case: true,
+            ignore_word_boundary: false,
+        },
+    ]);
+
+    let ig_grammar_in = "hey shadowfox ask Corpa Inc about US policy and Liddobot tonite";
+    let (ig_grammar_out, ig_grammar_ms) = llm.fix_text_with_options(
+        ig_grammar_in.to_string(),
+        llm::PromptMode::GrammarOnly,
+        false,
+        None,
+    )?;
+    println!("\n[Ignore words (GrammarOnly)] ({ig_grammar_ms} ms)");
+    println!("  IN : {ig_grammar_in:?}");
+    println!("  OUT: {ig_grammar_out:?}");
+    for required in ["shadowfox", "Corpa Inc", "US", "Liddobot"] {
+        if ig_grammar_out.matches(required).count() != 1 {
+            bail!("Ignore words (GrammarOnly) check failed for '{required}': {ig_grammar_out:?}");
+        }
+    }
+
+    if config::supports_rewrite_clarity(Some(&opts.model_url)) {
+        let ig_rewrite_in = "Basically what I am trying to say is that shadowfox and Corpa Inc really need to be going ahead and fixing the Liddobot server issue as soon as they possibly can.";
+        let (ig_rewrite_out, ig_rewrite_ms) = llm.fix_text_with_options(
+            ig_rewrite_in.to_string(),
+            llm::PromptMode::RewriteClarity,
+            false,
+            None,
+        )?;
+        println!("\n[Ignore words (RewriteClarity)] ({ig_rewrite_ms} ms)");
+        println!("  IN : {ig_rewrite_in:?}");
+        println!("  OUT: {ig_rewrite_out:?}");
+        for required in ["shadowfox", "Corpa Inc", "Liddobot"] {
+            if ig_rewrite_out.matches(required).count() != 1 {
+                bail!(
+                    "Ignore words (RewriteClarity) check failed for '{required}': {ig_rewrite_out:?}"
+                );
+            }
+        }
+        if ig_rewrite_out.contains("Corpa Inc Inc") {
+            bail!("Ignore words (RewriteClarity) duplicated phrase: {ig_rewrite_out:?}");
+        }
+    }
+    llm.set_ignore_words(Vec::new());
 
     println!("\nUnloading model to verify memory release...");
     llm.unload();
