@@ -12,9 +12,9 @@ Use **Live Fix** to press a system-wide hotkey in any text field (with automatic
 
 ## Demo Video
 
-[![Watch the LLM-Grammarly Demo on YouTube](assets/demo-thumbnail-v5.jpg)](https://youtu.be/zjUS3wa7yuY)
+[![Watch the LLM-Grammarly Demo on YouTube](assets/demo-thumbnail-v5.jpg)](https://www.youtube.com/watch?v=tPXEYWDcJTQ)
 
-▶ **[Watch the demo on YouTube](https://youtu.be/zjUS3wa7yuY)** — Portable GitHub download & quick setup, F8 Live Fix with instant floating word-diff popup, Review Docs (`.docx`/`.md`/`.txt`) batch diffs with automatic backups, and Ignore Words lore/name protection.
+▶ **[Watch the demo on YouTube](https://www.youtube.com/watch?v=tPXEYWDcJTQ)** — Portable GitHub download & quick setup, F8 Live Fix with instant floating word-diff popup, Review Docs (`.docx`/`.md`/`.txt`) batch diffs with automatic backups, and Ignore Words lore/name protection.
 
 ---
 
