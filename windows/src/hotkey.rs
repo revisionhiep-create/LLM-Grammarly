@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::HotkeyBinding;
-use crate::llm::{LlmHandle, PromptMode};
+use crate::llm::{LlmHandle, PromptMode, TokenLimitError, TokenLimitKind};
 
 const HOTKEY_FIX_ID: i32 = 1;
 const HOTKEY_TOGGLE_POWER_ID: i32 = 2;
@@ -50,7 +50,18 @@ pub enum HotkeyEvent {
         source_window: isize,
     },
     FixCopiedToClipboard { elapsed_ms: u128 },
-    FixSkipped { elapsed_ms: u128, reason: &'static str },
+    FixSkipped {
+        elapsed_ms: u128,
+        reason: &'static str,
+        source_window: isize,
+    },
+    FixTokenLimit {
+        kind: TokenLimitKind,
+        input_tokens: usize,
+        max_input_tokens: usize,
+        highlighted_only: bool,
+        source_window: isize,
+    },
     FixProtectedImages,
     FixNotice(String),
     FixError(String),
@@ -961,7 +972,7 @@ fn run_fix_pipeline(
                     changed: false,
                     original: None,
                     fixed: None,
-                    source_window: 0,
+                    source_window: if same_window { fg_before.0 as isize } else { 0 },
                 });
                 return;
             }
@@ -972,7 +983,11 @@ fn run_fix_pipeline(
                     fix_highlighted_only,
                     prev_clipboard.as_ref(),
                 );
-                notify(HotkeyEvent::FixSkipped { elapsed_ms, reason });
+                notify(HotkeyEvent::FixSkipped {
+                    elapsed_ms,
+                    reason,
+                    source_window: if same_window { fg_before.0 as isize } else { 0 },
+                });
                 return;
             }
 
@@ -1012,12 +1027,23 @@ fn run_fix_pipeline(
             }
         }
         Err(err) => {
+            let same_window = is_same_foreground(fg_before);
             dismiss_selection_and_restore(
-                is_same_foreground(fg_before),
+                same_window,
                 fix_highlighted_only,
                 prev_clipboard.as_ref(),
             );
-            notify(HotkeyEvent::FixError(err.to_string()));
+            if let Some(limit_err) = err.downcast_ref::<TokenLimitError>() {
+                notify(HotkeyEvent::FixTokenLimit {
+                    kind: limit_err.kind,
+                    input_tokens: limit_err.input_tokens,
+                    max_input_tokens: limit_err.max_input_tokens,
+                    highlighted_only: fix_highlighted_only,
+                    source_window: if same_window { fg_before.0 as isize } else { 0 },
+                });
+            } else {
+                notify(HotkeyEvent::FixError(err.to_string()));
+            }
         }
     }
 }

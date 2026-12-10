@@ -56,6 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::DiffPopupDismiss;
 use crate::doc_review::{compute_word_diff, DiffOp};
+use crate::llm::TokenLimitKind;
 
 const POPUP_MAX_WIDTH_DIP: i32 = 520;
 const POPUP_MIN_WIDTH_DIP: i32 = 300;
@@ -325,10 +326,90 @@ pub fn build_compact_diff_runs(original: &str, fixed: &str) -> CompactDiff {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupNoticeTone {
+    Success = 0,
+    Warning = 1,
+}
+
+pub fn format_token_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_token_limit_popup_message(
+    kind: TokenLimitKind,
+    input_tokens: usize,
+    max_input_tokens: usize,
+    highlighted_only: bool,
+) -> (String, String) {
+    let input_str = format_token_count(input_tokens);
+    let title = if max_input_tokens > 0 {
+        format!(
+            "Text too long ({input_str} / ~{} tokens)",
+            format_token_count(max_input_tokens)
+        )
+    } else {
+        format!("Text too long ({input_str} tokens)")
+    };
+
+    let body = match (kind, highlighted_only) {
+        (TokenLimitKind::InputTooLong, false) => {
+            "This text exceeds Live Fix's token limit. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+        }
+        (TokenLimitKind::InputTooLong, true) => {
+            "This selection exceeds Live Fix's token limit. Try highlighting a shorter section or using Review Docs."
+        }
+        (TokenLimitKind::OutputTruncated, false) => {
+            "Live Fix hit its token limit before finishing. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+        }
+        (TokenLimitKind::OutputTruncated, true) => {
+            "Live Fix hit its token limit before finishing. Try highlighting a shorter section or using Review Docs."
+        }
+    };
+
+    (title, body.to_string())
+}
+
+pub fn format_skipped_popup_message(reason: &str) -> (String, String) {
+    (
+        "No changes made".to_string(),
+        format!("Kept your original text because the model output looked unexpected ({reason})."),
+    )
+}
+
+pub fn diff_popup_header_left(change_count: usize, undo_shortcut: &str) -> String {
+    let count_lbl = if change_count == 1 {
+        "1 fix".to_string()
+    } else {
+        format!("{change_count} fixes")
+    };
+    format!("{count_lbl} · {undo_shortcut} to undo")
+}
+
+#[derive(Clone)]
+enum PopupContent {
+    Diff {
+        original: String,
+        diff: CompactDiff,
+    },
+    Notice {
+        tone: PopupNoticeTone,
+        title: String,
+        message: String,
+    },
+}
+
 #[derive(Clone)]
 struct ShowRequest {
-    original: String,
-    diff: CompactDiff,
+    content: PopupContent,
     auto_dismiss_ms: Option<u64>,
     dark_mode: bool,
     source_hwnd: isize,
@@ -565,36 +646,11 @@ impl DiffPopupHandle {
         self.is_window_alive()
     }
 
-    pub fn show(
-        &mut self,
-        original: String,
-        fixed: String,
-        dark_mode: bool,
-        source_window: isize,
-        dismiss_mode: DiffPopupDismiss,
-    ) {
-        let diff = build_compact_diff_runs(&original, &fixed);
-        if diff.change_count == 0 || diff.pages.is_empty() {
-            return;
-        }
+    fn enqueue_show(&mut self, req: ShowRequest) {
         if !self.ensure_alive() {
             return;
         }
-        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
-        let req = ShowRequest {
-            original,
-            diff,
-            auto_dismiss_ms,
-            dark_mode,
-            source_hwnd: source_window,
-        };
-        *lock_unpoisoned(&self.pending_show) = Some(ShowRequest {
-            original: req.original.clone(),
-            diff: req.diff.clone(),
-            auto_dismiss_ms: req.auto_dismiss_ms,
-            dark_mode: req.dark_mode,
-            source_hwnd: req.source_hwnd,
-        });
+        *lock_unpoisoned(&self.pending_show) = Some(req.clone());
         let posted = unsafe {
             PostMessageW(
                 HWND(self.hwnd_raw as *mut c_void),
@@ -618,6 +674,56 @@ impl DiffPopupHandle {
                 }
             }
         }
+    }
+
+    pub fn show(
+        &mut self,
+        original: String,
+        fixed: String,
+        dark_mode: bool,
+        source_window: isize,
+        dismiss_mode: DiffPopupDismiss,
+    ) {
+        let diff = build_compact_diff_runs(&original, &fixed);
+        if diff.change_count == 0 || diff.pages.is_empty() {
+            return;
+        }
+        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(diff.duration_ms);
+        self.enqueue_show(ShowRequest {
+            content: PopupContent::Diff { original, diff },
+            auto_dismiss_ms,
+            dark_mode,
+            source_hwnd: source_window,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_notice(
+        &mut self,
+        tone: PopupNoticeTone,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        default_duration_ms: u64,
+        dark_mode: bool,
+        source_window: isize,
+        dismiss_mode: DiffPopupDismiss,
+    ) {
+        let title = title.into();
+        let message = message.into();
+        if title.trim().is_empty() && message.trim().is_empty() {
+            return;
+        }
+        let auto_dismiss_ms = dismiss_mode.resolve_duration_ms(default_duration_ms);
+        self.enqueue_show(ShowRequest {
+            content: PopupContent::Notice {
+                tone,
+                title,
+                message,
+            },
+            auto_dismiss_ms,
+            dark_mode,
+            source_hwnd: source_window,
+        });
     }
 
     pub fn dismiss(&self) {
@@ -678,6 +784,7 @@ struct PopupPalette {
     text_primary: COLORREF,
     text_muted: COLORREF,
     dot_ready: COLORREF,
+    dot_warning: COLORREF,
     btn_bg: COLORREF,
     btn_border: COLORREF,
     del_bg: COLORREF,
@@ -699,6 +806,7 @@ impl PopupPalette {
                 text_primary: rgb(242, 240, 234),
                 text_muted: rgb(176, 174, 165),
                 dot_ready: rgb(92, 166, 116),
+                dot_warning: rgb(235, 172, 74),
                 btn_bg: rgb(43, 42, 39),
                 btn_border: rgb(74, 72, 68),
                 del_bg: rgb(62, 34, 33),
@@ -713,6 +821,7 @@ impl PopupPalette {
                 text_primary: rgb(20, 20, 19),
                 text_muted: rgb(94, 93, 89),
                 dot_ready: rgb(63, 133, 88),
+                dot_warning: rgb(198, 124, 24),
                 btn_bg: rgb(237, 235, 226),
                 btn_border: rgb(209, 207, 197),
                 del_bg: rgb(250, 230, 228),
@@ -730,6 +839,10 @@ struct PopupState {
     uia_worker: Arc<UiaCaretWorker>,
     visible: bool,
     dark_mode: bool,
+    is_notice: bool,
+    notice_tone: PopupNoticeTone,
+    notice_title: String,
+    notice_body: String,
     original_text: String,
     diff: CompactDiff,
     page_index: usize,
@@ -769,6 +882,10 @@ impl PopupState {
             uia_worker,
             visible: false,
             dark_mode: true,
+            is_notice: false,
+            notice_tone: PopupNoticeTone::Success,
+            notice_title: String::new(),
+            notice_body: String::new(),
             original_text: String::new(),
             diff: CompactDiff {
                 pages: Vec::new(),
@@ -946,25 +1063,22 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
     let font_bold = make_ui_font(scale_px(13, dpi), true, false);
     let font_strike = make_ui_font(scale_px(13, dpi), false, true);
 
-    let total_pages = state.diff.pages.len().max(1);
+    let total_pages = if state.is_notice {
+        1
+    } else {
+        state.diff.pages.len().max(1)
+    };
     if state.page_index >= total_pages {
         state.page_index = 0;
     }
 
-    let count_lbl = if state.diff.change_count == 1 {
-        "1 fix".to_string()
+    let copy_btn_w = if state.is_notice {
+        0
     } else {
-        format!("{} fixes", state.diff.change_count)
+        let (copy_w, _) = measure_text(mem_dc, font_hdr, "Copy original");
+        copy_w + scale_px(14, dpi)
     };
-    let header_left = if total_pages > 1 {
-        count_lbl
-    } else {
-        format!("{count_lbl} · Ctrl+Z to undo")
-    };
-    let (hdr_left_w, _) = measure_text(mem_dc, font_hdr, &header_left);
-    let (copy_w, _) = measure_text(mem_dc, font_hdr, "Copy original");
-    let copy_btn_w = copy_w + scale_px(14, dpi);
-    let expand_btn_w = scale_px(22, dpi);
+    let expand_btn_w = if state.is_notice { 0 } else { scale_px(22, dpi) };
     let close_btn_w = scale_px(22, dpi);
     let btn_gap = scale_px(5, dpi);
 
@@ -972,28 +1086,48 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
     let page_lbl = format!("{}/{}", state.page_index + 1, total_pages);
     let (page_lbl_w_raw, _) = measure_text(mem_dc, font_hdr, &page_lbl);
     let page_lbl_w = page_lbl_w_raw + scale_px(6, dpi);
-    let pager_total_w = if total_pages > 1 {
+    let pager_total_w = if !state.is_notice && total_pages > 1 {
         nav_arrow_w + scale_px(2, dpi) + page_lbl_w + scale_px(2, dpi) + nav_arrow_w + scale_px(8, dpi)
     } else {
         0
     };
 
-    let min_header_w = scale_px(14, dpi)
-        + hdr_left_w
-        + scale_px(10, dpi)
-        + pager_total_w
-        + copy_btn_w
-        + btn_gap
-        + expand_btn_w
-        + btn_gap
-        + close_btn_w;
+    let header_left = if state.is_notice {
+        state.notice_title.clone()
+    } else {
+        diff_popup_header_left(state.diff.change_count, "Ctrl+Z")
+    };
+    let (hdr_left_w, _) = measure_text(mem_dc, font_hdr, &header_left);
 
-    let page_segments: &[DiffSegment] = state
-        .diff
-        .pages
-        .get(state.page_index)
-        .map(|p| p.segments.as_slice())
-        .unwrap_or(&[]);
+    let min_header_w = if state.is_notice {
+        scale_px(15, dpi) + hdr_left_w + scale_px(10, dpi) + close_btn_w
+    } else {
+        scale_px(15, dpi)
+            + hdr_left_w
+            + scale_px(10, dpi)
+            + pager_total_w
+            + copy_btn_w
+            + btn_gap
+            + expand_btn_w
+            + btn_gap
+            + close_btn_w
+    };
+
+    let notice_segments;
+    let page_segments: &[DiffSegment] = if state.is_notice {
+        notice_segments = vec![DiffSegment {
+            kind: DiffSegmentKind::Equal,
+            text: state.notice_body.clone(),
+        }];
+        &notice_segments
+    } else {
+        state
+            .diff
+            .pages
+            .get(state.page_index)
+            .map(|p| p.segments.as_slice())
+            .unwrap_or(&[])
+    };
     let words = split_for_wrapping(page_segments);
     let mut lines: Vec<Vec<(String, DiffSegmentKind, i32, i32)>> = vec![Vec::new()];
     let mut line_widths: Vec<i32> = vec![0];
@@ -1098,46 +1232,54 @@ unsafe fn compute_popup_layout(hwnd: HWND, state: &mut PopupState) {
         right: close_r,
         bottom: pad_top + header_h,
     };
-    let expand_r = state.close_btn_rect.left - btn_gap;
-    state.expand_btn_rect = RECT {
-        left: expand_r - expand_btn_w,
-        top: pad_top,
-        right: expand_r,
-        bottom: pad_top + header_h,
-    };
-    let copy_r = state.expand_btn_rect.left - btn_gap;
-    state.copy_btn_rect = RECT {
-        left: copy_r - copy_btn_w,
-        top: pad_top,
-        right: copy_r,
-        bottom: pad_top + header_h,
-    };
-    if total_pages > 1 {
-        let next_r = state.copy_btn_rect.left - scale_px(8, dpi);
-        state.next_btn_rect = RECT {
-            left: next_r - nav_arrow_w,
-            top: pad_top,
-            right: next_r,
-            bottom: pad_top + header_h,
-        };
-        let lbl_r = state.next_btn_rect.left - scale_px(2, dpi);
-        state.page_label_rect = RECT {
-            left: lbl_r - page_lbl_w,
-            top: pad_top,
-            right: lbl_r,
-            bottom: pad_top + header_h,
-        };
-        let prev_r = state.page_label_rect.left - scale_px(2, dpi);
-        state.prev_btn_rect = RECT {
-            left: prev_r - nav_arrow_w,
-            top: pad_top,
-            right: prev_r,
-            bottom: pad_top + header_h,
-        };
-    } else {
+    if state.is_notice {
+        state.expand_btn_rect = RECT::default();
+        state.copy_btn_rect = RECT::default();
         state.prev_btn_rect = RECT::default();
         state.page_label_rect = RECT::default();
         state.next_btn_rect = RECT::default();
+    } else {
+        let expand_r = state.close_btn_rect.left - btn_gap;
+        state.expand_btn_rect = RECT {
+            left: expand_r - expand_btn_w,
+            top: pad_top,
+            right: expand_r,
+            bottom: pad_top + header_h,
+        };
+        let copy_r = state.expand_btn_rect.left - btn_gap;
+        state.copy_btn_rect = RECT {
+            left: copy_r - copy_btn_w,
+            top: pad_top,
+            right: copy_r,
+            bottom: pad_top + header_h,
+        };
+        if total_pages > 1 {
+            let next_r = state.copy_btn_rect.left - scale_px(8, dpi);
+            state.next_btn_rect = RECT {
+                left: next_r - nav_arrow_w,
+                top: pad_top,
+                right: next_r,
+                bottom: pad_top + header_h,
+            };
+            let lbl_r = state.next_btn_rect.left - scale_px(2, dpi);
+            state.page_label_rect = RECT {
+                left: lbl_r - page_lbl_w,
+                top: pad_top,
+                right: lbl_r,
+                bottom: pad_top + header_h,
+            };
+            let prev_r = state.page_label_rect.left - scale_px(2, dpi);
+            state.prev_btn_rect = RECT {
+                left: prev_r - nav_arrow_w,
+                top: pad_top,
+                right: prev_r,
+                bottom: pad_top + header_h,
+            };
+        } else {
+            state.prev_btn_rect = RECT::default();
+            state.page_label_rect = RECT::default();
+            state.next_btn_rect = RECT::default();
+        }
     }
 
     let _ = DeleteObject(HGDIOBJ(font_hdr.0));
@@ -1393,6 +1535,10 @@ unsafe fn hide_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>) {
         set_raw_input_enabled(hwnd, false, &mut state.raw_input_active);
         let was_visible = state.visible;
         state.visible = false;
+        state.is_notice = false;
+        state.notice_tone = PopupNoticeTone::Success;
+        state.notice_title.clear();
+        state.notice_body.clear();
         state.original_text.clear();
         state.page_index = 0;
         state.remaining_ms = None;
@@ -1425,8 +1571,32 @@ unsafe fn show_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>, req: Sho
         let Ok(mut state) = state_cell.try_borrow_mut() else {
             return;
         };
-        state.original_text = req.original;
-        state.diff = req.diff;
+        match req.content {
+            PopupContent::Diff { original, diff } => {
+                state.is_notice = false;
+                state.notice_tone = PopupNoticeTone::Success;
+                state.notice_title.clear();
+                state.notice_body.clear();
+                state.original_text = original;
+                state.diff = diff;
+            }
+            PopupContent::Notice {
+                tone,
+                title,
+                message,
+            } => {
+                state.is_notice = true;
+                state.notice_tone = tone;
+                state.notice_title = title;
+                state.notice_body = message;
+                state.original_text.clear();
+                state.diff = CompactDiff {
+                    pages: Vec::new(),
+                    change_count: 0,
+                    duration_ms: 0,
+                };
+            }
+        }
         state.page_index = 0;
         state.dark_mode = req.dark_mode;
         state.source_hwnd = source_hwnd;
@@ -1533,8 +1703,13 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     // Status dot
     let dot_d = scale_px(8, dpi);
     let dot_y = pad_top + scale_px(8, dpi);
-    let dot_brush = CreateSolidBrush(pal.dot_ready);
-    let dot_pen = CreatePen(PS_SOLID, 1, pal.dot_ready);
+    let dot_color = if state.is_notice && state.notice_tone == PopupNoticeTone::Warning {
+        pal.dot_warning
+    } else {
+        pal.dot_ready
+    };
+    let dot_brush = CreateSolidBrush(dot_color);
+    let dot_pen = CreatePen(PS_SOLID, 1, dot_color);
     let op = SelectObject(mem_dc, HGDIOBJ(dot_pen.0));
     let ob = SelectObject(mem_dc, HGDIOBJ(dot_brush.0));
     let _ = windows::Win32::Graphics::Gdi::Ellipse(mem_dc, pad_x, dot_y, pad_x + dot_d, dot_y + dot_d);
@@ -1549,13 +1724,21 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let font_bold = make_ui_font(scale_px(13, dpi), true, false);
     let font_strike = make_ui_font(scale_px(13, dpi), false, true);
 
-    let total_pages = state.diff.pages.len().max(1);
-    let left_edge_limit = if total_pages > 1 {
+    let total_pages = if state.is_notice {
+        1
+    } else {
+        state.diff.pages.len().max(1)
+    };
+    let left_edge_limit = if state.is_notice {
+        state.close_btn_rect.left - scale_px(6, dpi)
+    } else if total_pages > 1 {
         state.prev_btn_rect.left - scale_px(6, dpi)
     } else {
         state.copy_btn_rect.left - scale_px(6, dpi)
     };
-    let count_lbl = if state.diff.change_count == 1 {
+    let title_lbl = if state.is_notice {
+        state.notice_title.clone()
+    } else if state.diff.change_count == 1 {
         "1 fix".to_string()
     } else {
         format!("{} fixes", state.diff.change_count)
@@ -1568,16 +1751,16 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     };
     let old_font = SelectObject(mem_dc, HGDIOBJ(font_hdr.0));
     SetTextColor(mem_dc, pal.text_primary);
-    let mut w_count = wide_slice(&count_lbl);
+    let mut w_count = wide_slice(&title_lbl);
     let _ = DrawTextW(
         mem_dc,
         &mut w_count,
         &mut count_rc,
         DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
     );
-    let (cw_count, _) = measure_text(mem_dc, font_hdr, &count_lbl);
+    let (cw_count, _) = measure_text(mem_dc, font_hdr, &title_lbl);
 
-    if total_pages <= 1 {
+    if !state.is_notice {
         let mut hint_rc = RECT {
             left: count_rc.left + cw_count + scale_px(8, dpi),
             top: pad_top,
@@ -1603,7 +1786,7 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let op2 = SelectObject(mem_dc, HGDIOBJ(btn_pen.0));
     let ob2 = SelectObject(mem_dc, HGDIOBJ(btn_brush.0));
     let rad = scale_px(6, dpi);
-    if total_pages > 1 {
+    if !state.is_notice && total_pages > 1 {
         let _ = RoundRect(
             mem_dc,
             state.prev_btn_rect.left,
@@ -1623,24 +1806,26 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
             rad,
         );
     }
-    let _ = RoundRect(
-        mem_dc,
-        state.copy_btn_rect.left,
-        state.copy_btn_rect.top,
-        state.copy_btn_rect.right,
-        state.copy_btn_rect.bottom,
-        rad,
-        rad,
-    );
-    let _ = RoundRect(
-        mem_dc,
-        state.expand_btn_rect.left,
-        state.expand_btn_rect.top,
-        state.expand_btn_rect.right,
-        state.expand_btn_rect.bottom,
-        rad,
-        rad,
-    );
+    if !state.is_notice {
+        let _ = RoundRect(
+            mem_dc,
+            state.copy_btn_rect.left,
+            state.copy_btn_rect.top,
+            state.copy_btn_rect.right,
+            state.copy_btn_rect.bottom,
+            rad,
+            rad,
+        );
+        let _ = RoundRect(
+            mem_dc,
+            state.expand_btn_rect.left,
+            state.expand_btn_rect.top,
+            state.expand_btn_rect.right,
+            state.expand_btn_rect.bottom,
+            rad,
+            rad,
+        );
+    }
     let _ = RoundRect(
         mem_dc,
         state.close_btn_rect.left,
@@ -1656,7 +1841,7 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
     let _ = DeleteObject(HGDIOBJ(btn_pen.0));
 
     SelectObject(mem_dc, HGDIOBJ(font_hdr.0));
-    if total_pages > 1 {
+    if !state.is_notice && total_pages > 1 {
         SetTextColor(
             mem_dc,
             if state.page_index > 0 {
@@ -1703,30 +1888,34 @@ unsafe fn paint_popup(hwnd: HWND, state: &PopupState) {
         );
     }
 
-    SetTextColor(mem_dc, pal.text_primary);
-    let copy_label = if state.copied_until.is_some() {
-        "Copied!"
-    } else {
-        "Copy original"
-    };
-    let mut w_copy = wide_slice(copy_label);
-    let mut cpy_rc = state.copy_btn_rect;
-    let _ = DrawTextW(
-        mem_dc,
-        &mut w_copy,
-        &mut cpy_rc,
-        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-    );
+    if !state.is_notice {
+        SetTextColor(mem_dc, pal.text_primary);
+        let copy_label = if state.copied_until.is_some() {
+            "Copied!"
+        } else {
+            "Copy original"
+        };
+        let mut w_copy = wide_slice(copy_label);
+        let mut cpy_rc = state.copy_btn_rect;
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_copy,
+            &mut cpy_rc,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
 
-    SetTextColor(mem_dc, pal.text_muted);
-    let mut w_exp = wide_slice("↗");
-    let mut exp_rc = state.expand_btn_rect;
-    let _ = DrawTextW(
-        mem_dc,
-        &mut w_exp,
-        &mut exp_rc,
-        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-    );
+        SetTextColor(mem_dc, pal.text_muted);
+        let mut w_exp = wide_slice("↗");
+        let mut exp_rc = state.expand_btn_rect;
+        let _ = DrawTextW(
+            mem_dc,
+            &mut w_exp,
+            &mut exp_rc,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+    } else {
+        SetTextColor(mem_dc, pal.text_muted);
+    }
 
     let mut w_close = wide_slice("×");
     let mut cls_rc = state.close_btn_rect;
@@ -1892,15 +2081,19 @@ unsafe fn dispatch_popup_msg(
                             y: pt.y - client.top,
                         };
                         let total_pages = state.diff.pages.len();
-                        let on_prev = total_pages > 1
+                        let on_prev = !state.is_notice
+                            && total_pages > 1
                             && state.page_index > 0
                             && PtInRect(&state.prev_btn_rect, rel).as_bool();
-                        let on_next = total_pages > 1
+                        let on_next = !state.is_notice
+                            && total_pages > 1
                             && state.page_index + 1 < total_pages
                             && PtInRect(&state.next_btn_rect, rel).as_bool();
-                        let on_btn = PtInRect(&state.copy_btn_rect, rel).as_bool()
-                            || PtInRect(&state.expand_btn_rect, rel).as_bool()
-                            || PtInRect(&state.close_btn_rect, rel).as_bool()
+                        let on_diff_btn = !state.is_notice
+                            && (PtInRect(&state.copy_btn_rect, rel).as_bool()
+                                || PtInRect(&state.expand_btn_rect, rel).as_bool());
+                        let on_btn = PtInRect(&state.close_btn_rect, rel).as_bool()
+                            || on_diff_btn
                             || on_prev
                             || on_next;
                         drop(state);
@@ -1969,16 +2162,18 @@ unsafe fn dispatch_popup_msg(
                     };
                     if PtInRect(&state.close_btn_rect, pt).as_bool() {
                         ClickAction::Close
-                    } else if PtInRect(&state.expand_btn_rect, pt).as_bool() {
+                    } else if !state.is_notice && PtInRect(&state.expand_btn_rect, pt).as_bool() {
                         ClickAction::Expand(Arc::clone(&state.on_expand))
-                    } else if PtInRect(&state.copy_btn_rect, pt).as_bool() {
+                    } else if !state.is_notice && PtInRect(&state.copy_btn_rect, pt).as_bool() {
                         state.copied_until = Some(Instant::now() + Duration::from_millis(700));
                         ClickAction::CopyOriginal(state.original_text.clone())
-                    } else if state.diff.pages.len() > 1
+                    } else if !state.is_notice
+                        && state.diff.pages.len() > 1
                         && PtInRect(&state.prev_btn_rect, pt).as_bool()
                     {
                         ClickAction::PageStep(-1)
-                    } else if state.diff.pages.len() > 1
+                    } else if !state.is_notice
+                        && state.diff.pages.len() > 1
                         && PtInRect(&state.next_btn_rect, pt).as_bool()
                     {
                         ClickAction::PageStep(1)
@@ -2014,7 +2209,7 @@ unsafe fn dispatch_popup_msg(
                     let Ok(mut state) = state_cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
                     };
-                    if state.visible && state.diff.pages.len() > 1 {
+                    if state.visible && !state.is_notice && state.diff.pages.len() > 1 {
                         let now = Instant::now();
                         let from_raw = state
                             .last_raw_wheel_at
@@ -2155,6 +2350,7 @@ unsafe fn dispatch_popup_msg(
                                         next_action = InputAction::Hide;
                                     }
                                 } else if (btn_flags & RI_MOUSE_WHEEL_FLAG) != 0
+                                    && !state.is_notice
                                     && state.diff.pages.len() > 1
                                 {
                                     let mut pt = POINT::default();
@@ -2606,5 +2802,50 @@ mod tests {
         assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -60, t2), None);
         assert_eq!(accum, -60);
         assert_eq!(consume_wheel_delta(&mut accum, &mut last_flip, -60, t2), Some(1));
+    }
+
+    #[test]
+    fn format_token_count_and_limit_messages_cover_all_modes() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(1550), "1,550");
+        assert_eq!(format_token_count(1234567), "1,234,567");
+
+        let (title, body) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, false);
+        assert_eq!(title, "Text too long (1,840 / ~1,550 tokens)");
+        assert!(body.contains("Highlight (selection) mode"));
+        assert!(body.contains("reviewing less text"));
+
+        let (title_hl, body_hl) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, true);
+        assert_eq!(title_hl, "Text too long (1,840 / ~1,550 tokens)");
+        assert!(body_hl.contains("highlighting a shorter section"));
+        assert!(!body_hl.contains("switching to Highlight"));
+
+        let (title_trunc, body_trunc) =
+            format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, false);
+        assert_eq!(title_trunc, "Text too long (1,200 / ~1,550 tokens)");
+        assert!(body_trunc.contains("hit its token limit"));
+        assert!(body_trunc.contains("Highlight (selection) mode"));
+
+        let (title_trunc_hl, body_trunc_hl) =
+            format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, true);
+        assert_eq!(title_trunc_hl, "Text too long (1,200 / ~1,550 tokens)");
+        assert!(body_trunc_hl.contains("highlighting a shorter section"));
+
+        let (title_zero, _) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 2100, 0, false);
+        assert_eq!(title_zero, "Text too long (2,100 tokens)");
+
+        let (skip_title, skip_body) = format_skipped_popup_message("model returned commentary");
+        assert_eq!(skip_title, "No changes made");
+        assert!(skip_body.contains("model returned commentary"));
+
+        assert_eq!(diff_popup_header_left(1, "Ctrl+Z"), "1 fix · Ctrl+Z to undo");
+        assert_eq!(
+            diff_popup_header_left(4, "Ctrl+Z"),
+            "4 fixes · Ctrl+Z to undo"
+        );
     }
 }

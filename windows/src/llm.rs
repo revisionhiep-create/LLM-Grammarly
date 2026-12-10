@@ -40,6 +40,74 @@ impl PromptMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenLimitKind {
+    InputTooLong,
+    OutputTruncated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenLimitError {
+    pub kind: TokenLimitKind,
+    pub input_tokens: usize,
+    pub max_input_tokens: usize,
+}
+
+impl std::fmt::Display for TokenLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            TokenLimitKind::InputTooLong => {
+                if self.max_input_tokens > 0 {
+                    write!(
+                        f,
+                        "Selected text is too long ({} / ~{} tokens); try a shorter selection or Review Docs",
+                        self.input_tokens, self.max_input_tokens
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Selected text is too long ({} tokens); try a shorter selection or Review Docs",
+                        self.input_tokens
+                    )
+                }
+            }
+            TokenLimitKind::OutputTruncated => {
+                if self.max_input_tokens > 0 {
+                    write!(
+                        f,
+                        "Model output was truncated before finishing ({} / ~{} tokens); try a shorter selection",
+                        self.input_tokens, self.max_input_tokens
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Model output was truncated before finishing ({} tokens); try a shorter selection",
+                        self.input_tokens
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl std::error::Error for TokenLimitError {}
+
+pub fn compute_max_input_tokens(
+    n_ctx: usize,
+    prompt_tokens_len: usize,
+    input_tokens_count: usize,
+    mode: PromptMode,
+) -> usize {
+    let prompt_overhead = prompt_tokens_len.saturating_sub(input_tokens_count);
+    let available = n_ctx.saturating_sub(prompt_overhead);
+    if mode.uses_grammar_sanity_check() {
+        available.saturating_sub(32) / 2
+    } else {
+        let est = (available.saturating_sub(32) * 5) / 9;
+        est.min(available.saturating_sub(64))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PromptSpec {
     tag: String,
@@ -1197,15 +1265,19 @@ fn infer_once(
     let prompt_tokens = tokenize_prompt(model, prompt_cfg, &spec, core_lf)?;
 
     let input_tokens_count = vocab.tokenize(core_lf.as_bytes(), false, false).len().max(1);
+    let max_input_tokens =
+        compute_max_input_tokens(n_ctx, prompt_tokens.len(), input_tokens_count, mode);
     let min_needed_output = if mode.uses_grammar_sanity_check() {
         input_tokens_count + 32
     } else {
         (input_tokens_count * 4 / 5).max(32) + 32
     };
     if prompt_tokens.len() + min_needed_output > n_ctx {
-        bail!(
-            "Selected text is too long ({input_tokens_count} tokens); try a shorter selection or Review Docs"
-        );
+        return Err(anyhow::Error::new(TokenLimitError {
+            kind: TokenLimitKind::InputTooLong,
+            input_tokens: input_tokens_count,
+            max_input_tokens,
+        }));
     }
 
     let remaining_ctx = n_ctx.saturating_sub(prompt_tokens.len());
@@ -1245,7 +1317,11 @@ fn infer_once(
     }
 
     if !stopped_cleanly {
-        bail!("Model output was truncated before finishing; try a shorter selection");
+        return Err(anyhow::Error::new(TokenLimitError {
+            kind: TokenLimitKind::OutputTruncated,
+            input_tokens: input_tokens_count,
+            max_input_tokens,
+        }));
     }
 
     let raw_output = String::from_utf8_lossy(&output_bytes);
@@ -1915,5 +1991,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(cancel_err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn compute_max_input_tokens_respects_context_and_overhead() {
+        // n_ctx = 4096, prompt overhead = 900 -> available = 3196
+        let grammar_max = compute_max_input_tokens(4096, 1400, 500, PromptMode::GrammarOnly);
+        assert_eq!(grammar_max, (3196 - 32) / 2);
+
+        let rewrite_max = compute_max_input_tokens(4096, 1400, 500, PromptMode::RewriteClarity);
+        assert_eq!(rewrite_max, (3196 - 32) * 5 / 9);
+
+        // When available space is tight (< 104), the `- 64` cap binds tighter than `5/9`.
+        let tight_rewrite_max = compute_max_input_tokens(512, 480, 50, PromptMode::RewriteClarity);
+        assert_eq!(tight_rewrite_max, 82 - 64);
+
+        // Zero-saturation safety when prompt overhead exceeds n_ctx.
+        assert_eq!(
+            compute_max_input_tokens(512, 700, 100, PromptMode::GrammarOnly),
+            0
+        );
+        assert_eq!(
+            compute_max_input_tokens(512, 700, 100, PromptMode::RewriteClarity),
+            0
+        );
+    }
+
+    #[test]
+    fn token_limit_error_downcasts_through_run_fix_with_backend() {
+        let err = run_fix_with_backend(PromptMode::GrammarOnly, "helo", None, |_| {
+            Err(anyhow::Error::new(TokenLimitError {
+                kind: TokenLimitKind::InputTooLong,
+                input_tokens: 1840,
+                max_input_tokens: 1550,
+            }))
+        })
+        .unwrap_err();
+        let limit = err
+            .downcast_ref::<TokenLimitError>()
+            .expect("expected TokenLimitError");
+        assert_eq!(limit.kind, TokenLimitKind::InputTooLong);
+        assert_eq!(limit.input_tokens, 1840);
+        assert_eq!(limit.max_input_tokens, 1550);
+        assert!(err.to_string().contains("Selected text is too long"));
+
+        let trunc = TokenLimitError {
+            kind: TokenLimitKind::OutputTruncated,
+            input_tokens: 1200,
+            max_input_tokens: 1550,
+        };
+        assert!(trunc
+            .to_string()
+            .contains("Model output was truncated before finishing"));
     }
 }

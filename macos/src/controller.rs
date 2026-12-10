@@ -9,7 +9,10 @@ use crate::config::{
     local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
     DiffPopupDismiss, HotkeyBinding,
 };
-use crate::diff_popup::{build_paragraph_diffs, DiffPopupHandle};
+use crate::diff_popup::{
+    build_paragraph_diffs, format_skipped_popup_message, format_token_limit_popup_message,
+    DiffPopupHandle, PopupNoticeTone,
+};
 use crate::doc_review::DiffOp;
 use crate::downloader::{download_model, DownloadProgress};
 use crate::hotkey::{HotkeyController, HotkeyEvent};
@@ -777,6 +780,10 @@ pub fn controller_loop(
                         sync_shell(true, false, Some(TaskbarProgress::None));
                     }
                     let show_popup = shared_show_diff_popup.load(Ordering::Relaxed);
+                    let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
+                        shared_diff_popup_dismiss.load(Ordering::Relaxed),
+                    );
+                    let dark_mode = shared_dark_mode.load(Ordering::Relaxed);
                     if changed {
                         if let (Some(orig), Some(fix)) = (original, fixed) {
                             let (paragraphs, total_paragraphs, change_count) =
@@ -790,20 +797,37 @@ pub fn controller_loop(
                                     paragraphs,
                                     total_paragraphs,
                                 });
-                            }
-                            if show_popup {
-                                let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
-                                    shared_diff_popup_dismiss.load(Ordering::Relaxed),
-                                );
-                                diff_popup.show(
-                                    orig,
-                                    fix,
-                                    shared_dark_mode.load(Ordering::Relaxed),
+                                if show_popup {
+                                    diff_popup.show(
+                                        orig,
+                                        fix,
+                                        dark_mode,
+                                        source_window,
+                                        dismiss_mode,
+                                    );
+                                }
+                            } else if show_popup && source_window != 0 {
+                                diff_popup.show_notice(
+                                    PopupNoticeTone::Success,
+                                    "Minor spacing adjusted",
+                                    "Only whitespace was adjusted · Cmd+Z to undo",
+                                    3500,
+                                    dark_mode,
                                     source_window,
                                     dismiss_mode,
                                 );
                             }
                         }
+                    } else if show_popup && source_window != 0 {
+                        diff_popup.show_notice(
+                            PopupNoticeTone::Success,
+                            "No changes needed",
+                            "Grammar and spelling already look good.",
+                            3500,
+                            dark_mode,
+                            source_window,
+                            dismiss_mode,
+                        );
                     }
                 }
                 HotkeyEvent::FixCopiedToClipboard { elapsed_ms } => {
@@ -841,7 +865,11 @@ pub fn controller_loop(
                         }
                     }
                 }
-                HotkeyEvent::FixSkipped { elapsed_ms, reason } => {
+                HotkeyEvent::FixSkipped {
+                    elapsed_ms,
+                    reason,
+                    source_window,
+                } => {
                     let updated = {
                         let mut s = state.lock().unwrap();
                         let backend_desc = match &s.phase {
@@ -866,6 +894,21 @@ pub fn controller_loop(
                     if updated {
                         sync_shell(true, false, Some(TaskbarProgress::None));
                     }
+                    if source_window != 0 {
+                        let (title, body) = format_skipped_popup_message(reason);
+                        let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
+                            shared_diff_popup_dismiss.load(Ordering::Relaxed),
+                        );
+                        diff_popup.show_notice(
+                            PopupNoticeTone::Warning,
+                            title,
+                            body,
+                            6000,
+                            shared_dark_mode.load(Ordering::Relaxed),
+                            source_window,
+                            dismiss_mode,
+                        );
+                    }
                     if shared_show_notifications.load(Ordering::Relaxed) {
                         if let Some(sh) = shell.as_ref() {
                             sh.notify(
@@ -873,6 +916,60 @@ pub fn controller_loop(
                                 format!("Skipped unexpected model output ({reason})"),
                                 true,
                             );
+                        }
+                    }
+                }
+                HotkeyEvent::FixTokenLimit {
+                    kind,
+                    input_tokens,
+                    max_input_tokens,
+                    highlighted_only,
+                    source_window,
+                } => {
+                    let (title, body) = format_token_limit_popup_message(
+                        kind,
+                        input_tokens,
+                        max_input_tokens,
+                        highlighted_only,
+                    );
+                    let updated = {
+                        let mut s = state.lock().unwrap();
+                        if s.phase.is_on() {
+                            if let AppPhase::Fixing { backend_desc } = &s.phase {
+                                s.phase = AppPhase::On {
+                                    backend_desc: backend_desc.clone(),
+                                };
+                            }
+                            let backend_desc = match &s.phase {
+                                AppPhase::On { backend_desc } => backend_desc.clone(),
+                                _ => "Model".to_string(),
+                            };
+                            s.notice = format!("{backend_desc} · {title}");
+                            s.error = Some(format!("{title}. {body}"));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        sync_shell(true, false, Some(TaskbarProgress::None));
+                    }
+                    if source_window != 0 {
+                        let dismiss_mode = DiffPopupDismiss::from_encoded_u32(
+                            shared_diff_popup_dismiss.load(Ordering::Relaxed),
+                        );
+                        diff_popup.show_notice(
+                            PopupNoticeTone::Warning,
+                            title,
+                            body,
+                            6500,
+                            shared_dark_mode.load(Ordering::Relaxed),
+                            source_window,
+                            dismiss_mode,
+                        );
+                    } else if shared_show_notifications.load(Ordering::Relaxed) {
+                        if let Some(sh) = shell.as_ref() {
+                            sh.notify("LLM Grammarly — Text Too Long", body, true);
                         }
                     }
                 }

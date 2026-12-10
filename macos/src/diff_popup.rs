@@ -3,6 +3,76 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::DiffPopupDismiss;
 use crate::doc_review::{compute_word_diff, DiffOp};
+use crate::llm::TokenLimitKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupNoticeTone {
+    Success = 0,
+    Warning = 1,
+}
+
+pub fn format_token_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_token_limit_popup_message(
+    kind: TokenLimitKind,
+    input_tokens: usize,
+    max_input_tokens: usize,
+    highlighted_only: bool,
+) -> (String, String) {
+    let input_str = format_token_count(input_tokens);
+    let title = if max_input_tokens > 0 {
+        format!(
+            "Text too long ({input_str} / ~{} tokens)",
+            format_token_count(max_input_tokens)
+        )
+    } else {
+        format!("Text too long ({input_str} tokens)")
+    };
+
+    let body = match (kind, highlighted_only) {
+        (TokenLimitKind::InputTooLong, false) => {
+            "This text exceeds Live Fix's token limit. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+        }
+        (TokenLimitKind::InputTooLong, true) => {
+            "This selection exceeds Live Fix's token limit. Try highlighting a shorter section or using Review Docs."
+        }
+        (TokenLimitKind::OutputTruncated, false) => {
+            "Live Fix hit its token limit before finishing. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+        }
+        (TokenLimitKind::OutputTruncated, true) => {
+            "Live Fix hit its token limit before finishing. Try highlighting a shorter section or using Review Docs."
+        }
+    };
+
+    (title, body.to_string())
+}
+
+pub fn format_skipped_popup_message(reason: &str) -> (String, String) {
+    (
+        "No changes made".to_string(),
+        format!("Kept your original text because the model output looked unexpected ({reason})."),
+    )
+}
+
+#[allow(dead_code)]
+pub fn diff_popup_header_left(change_count: usize, undo_shortcut: &str) -> String {
+    let count_lbl = if change_count == 1 {
+        "1 fix".to_string()
+    } else {
+        format!("{change_count} fixes")
+    };
+    format!("{count_lbl} · {undo_shortcut} to undo")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffSegmentKind {
@@ -253,6 +323,14 @@ extern "C" {
         original_utf8: *const c_char,
         source_pid: i32,
     );
+    fn macos_diff_popup_show_notice(
+        tone: u8,
+        title_utf8: *const c_char,
+        message_utf8: *const c_char,
+        duration_ms: u64,
+        dark_mode: bool,
+        source_pid: i32,
+    );
     fn macos_diff_popup_dismiss();
 }
 
@@ -317,6 +395,41 @@ impl DiffPopupHandle {
                 duration_ms,
                 dark_mode,
                 c_orig.as_ptr(),
+                source_window as i32,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_notice(
+        &mut self,
+        tone: PopupNoticeTone,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        default_duration_ms: u64,
+        dark_mode: bool,
+        source_window: isize,
+        dismiss_mode: DiffPopupDismiss,
+    ) {
+        let title = title.into();
+        let message = message.into();
+        if title.trim().is_empty() && message.trim().is_empty() {
+            return;
+        }
+        let duration_ms = dismiss_mode.resolve_duration_ms(default_duration_ms).unwrap_or(0);
+        let Ok(c_title) = CString::new(title.replace('\0', "")) else {
+            return;
+        };
+        let Ok(c_message) = CString::new(message.replace('\0', "")) else {
+            return;
+        };
+        unsafe {
+            macos_diff_popup_show_notice(
+                tone as u8,
+                c_title.as_ptr(),
+                c_message.as_ptr(),
+                duration_ms,
+                dark_mode,
                 source_window as i32,
             );
         }
@@ -501,5 +614,50 @@ mod tests {
         );
         assert!(!d_mismatch.pages.is_empty());
         assert!(rendered_all(&d_mismatch).contains("Fixed"));
+    }
+
+    #[test]
+    fn format_token_count_and_limit_messages_cover_all_modes() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(1550), "1,550");
+        assert_eq!(format_token_count(1234567), "1,234,567");
+
+        let (title, body) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, false);
+        assert_eq!(title, "Text too long (1,840 / ~1,550 tokens)");
+        assert!(body.contains("Highlight (selection) mode"));
+        assert!(body.contains("reviewing less text"));
+
+        let (title_hl, body_hl) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, true);
+        assert_eq!(title_hl, "Text too long (1,840 / ~1,550 tokens)");
+        assert!(body_hl.contains("highlighting a shorter section"));
+        assert!(!body_hl.contains("switching to Highlight"));
+
+        let (title_trunc, body_trunc) =
+            format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, false);
+        assert_eq!(title_trunc, "Text too long (1,200 / ~1,550 tokens)");
+        assert!(body_trunc.contains("hit its token limit"));
+        assert!(body_trunc.contains("Highlight (selection) mode"));
+
+        let (title_trunc_hl, body_trunc_hl) =
+            format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, true);
+        assert_eq!(title_trunc_hl, "Text too long (1,200 / ~1,550 tokens)");
+        assert!(body_trunc_hl.contains("highlighting a shorter section"));
+
+        let (title_zero, _) =
+            format_token_limit_popup_message(TokenLimitKind::InputTooLong, 2100, 0, false);
+        assert_eq!(title_zero, "Text too long (2,100 tokens)");
+
+        let (skip_title, skip_body) = format_skipped_popup_message("model returned commentary");
+        assert_eq!(skip_title, "No changes made");
+        assert!(skip_body.contains("model returned commentary"));
+
+        assert_eq!(diff_popup_header_left(1, "Cmd+Z"), "1 fix · Cmd+Z to undo");
+        assert_eq!(
+            diff_popup_header_left(4, "Cmd+Z"),
+            "4 fixes · Cmd+Z to undo"
+        );
     }
 }

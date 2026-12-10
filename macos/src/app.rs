@@ -2695,23 +2695,6 @@ impl KeyboardLlmApp {
             ui.horizontal(|ui| {
                 ui.label(text_bold("Last Fix Diff", 14.5, theme.text_primary));
                 if let Some(lf) = last_fix {
-                    let fix_lbl = if lf.change_count == 1 {
-                        "1 fix".to_string()
-                    } else {
-                        format!("{} fixes", lf.change_count)
-                    };
-                    let secs = (lf.elapsed_ms as f64) / 1000.0;
-                    let summary = if lf.total_paragraphs > 1 {
-                        format!(
-                            "{fix_lbl} · {}/{} paragraphs",
-                            lf.paragraphs.len(),
-                            lf.total_paragraphs
-                        )
-                    } else {
-                        format!("{fix_lbl} · {secs:.2}s")
-                    };
-                    ui.label(text_regular(summary, 11.5, theme.text_muted));
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
@@ -2773,6 +2756,25 @@ impl KeyboardLlmApp {
                     });
                 }
             });
+
+            if let Some(lf) = last_fix {
+                let fix_lbl = if lf.change_count == 1 {
+                    "1 fix".to_string()
+                } else {
+                    format!("{} fixes", lf.change_count)
+                };
+                let secs = (lf.elapsed_ms as f64) / 1000.0;
+                let summary = if lf.total_paragraphs > 1 {
+                    format!(
+                        "{fix_lbl} · {}/{} paragraphs · {secs:.2}s · Cmd+Z to undo",
+                        lf.paragraphs.len(),
+                        lf.total_paragraphs
+                    )
+                } else {
+                    format!("{fix_lbl} · {secs:.2}s · Cmd+Z to undo")
+                };
+                ui.label(text_regular(summary, 11.5, theme.text_muted));
+            }
 
             hairline_divider(ui, theme);
 

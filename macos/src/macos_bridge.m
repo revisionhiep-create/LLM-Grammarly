@@ -1108,6 +1108,10 @@ static CFTimeInterval g_diff_last_wheel_flip = 0.0;
 static CGFloat g_diff_scroll_accum = 0.0;
 static bool g_diff_was_hovered = false;
 static int32_t g_diff_source_pid = 0;
+static bool g_diff_is_notice = false;
+static uint8_t g_diff_notice_tone = 0;
+static NSString *g_diff_notice_title = nil;
+static NSString *g_diff_notice_message = nil;
 
 @implementation LlmGrammarlyDiffContentView
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -1116,7 +1120,7 @@ static int32_t g_diff_source_pid = 0;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-    if (g_diff_pages == nil || g_diff_pages.count <= 1) {
+    if (g_diff_is_notice || g_diff_pages == nil || g_diff_pages.count <= 1) {
         return;
     }
     if ([event momentumPhase] != NSEventPhaseNone) {
@@ -1183,6 +1187,10 @@ static void dismiss_diff_popup_on_main(void) {
     g_diff_original = nil;
     g_diff_btn_fg = nil;
     g_diff_btn_font = nil;
+    g_diff_is_notice = false;
+    g_diff_notice_tone = 0;
+    g_diff_notice_title = nil;
+    g_diff_notice_message = nil;
 }
 
 @implementation LlmGrammarlyDiffPopupTarget
@@ -1326,7 +1334,7 @@ void macos_diff_popup_dismiss(void) {
 }
 
 static void step_diff_popup_page_on_main(int delta) {
-    if (g_diff_pages == nil || g_diff_pages.count <= 1) {
+    if (g_diff_is_notice || g_diff_pages == nil || g_diff_pages.count <= 1) {
         return;
     }
     NSUInteger total = g_diff_pages.count;
@@ -1344,21 +1352,27 @@ static void step_diff_popup_page_on_main(int delta) {
 }
 
 static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
-    if (g_diff_pages == nil || g_diff_pages.count == 0) {
+    if (g_diff_is_notice) {
+        if (g_diff_notice_title == nil || g_diff_notice_message == nil) {
+            return;
+        }
+    } else if (g_diff_pages == nil || g_diff_pages.count == 0) {
         return;
     }
-    if (g_diff_page_index >= g_diff_pages.count) {
+    if (!g_diff_is_notice && g_diff_page_index >= g_diff_pages.count) {
         g_diff_page_index = 0;
     }
-    NSArray<NSDictionary *> *page_segments = g_diff_pages[g_diff_page_index];
+    NSArray<NSDictionary *> *page_segments = g_diff_is_notice ? nil : g_diff_pages[g_diff_page_index];
     bool dark_mode = g_diff_dark_mode;
-    NSUInteger total_pages = g_diff_pages.count;
+    NSUInteger total_pages = g_diff_is_notice ? 1 : g_diff_pages.count;
 
     NSColor *bg_col = dark_mode ? ns_rgb(31, 30, 28) : ns_rgb(250, 249, 245);
     NSColor *border_col = dark_mode ? ns_rgb(66, 64, 60) : ns_rgb(209, 207, 197);
     NSColor *txt_primary = dark_mode ? ns_rgb(242, 240, 234) : ns_rgb(20, 20, 19);
     NSColor *txt_muted = dark_mode ? ns_rgb(176, 174, 165) : ns_rgb(94, 93, 89);
     NSColor *dot_ready = dark_mode ? ns_rgb(92, 166, 116) : ns_rgb(63, 133, 88);
+    NSColor *dot_warning = dark_mode ? ns_rgb(235, 172, 74) : ns_rgb(198, 124, 24);
+    NSColor *dot_col = (g_diff_is_notice && g_diff_notice_tone == 1) ? dot_warning : dot_ready;
     NSColor *btn_bg = dark_mode ? ns_rgb(43, 42, 39) : ns_rgb(237, 235, 226);
     NSColor *del_bg = dark_mode ? ns_rgb(62, 34, 33) : ns_rgb(250, 230, 228);
     NSColor *del_fg = dark_mode ? ns_rgb(240, 138, 130) : ns_rgb(181, 51, 51);
@@ -1369,28 +1383,36 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
     NSFont *body_font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
     NSFont *ins_font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
 
-    for (NSDictionary *seg in page_segments) {
-        uint8_t kind = [seg[@"kind"] unsignedCharValue];
-        NSString *txt = seg[@"text"];
-        NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-        if (kind == 1) {
-            attrs[NSFontAttributeName] = body_font;
-            attrs[NSForegroundColorAttributeName] = del_fg;
-            attrs[NSBackgroundColorAttributeName] = del_bg;
-            attrs[NSStrikethroughStyleAttributeName] = @(NSUnderlineStyleSingle);
-            attrs[NSStrikethroughColorAttributeName] = del_fg;
-        } else if (kind == 2) {
-            attrs[NSFontAttributeName] = ins_font;
-            attrs[NSForegroundColorAttributeName] = ins_fg;
-            attrs[NSBackgroundColorAttributeName] = ins_bg;
-        } else if (kind == 3) {
-            attrs[NSFontAttributeName] = body_font;
-            attrs[NSForegroundColorAttributeName] = txt_muted;
-        } else {
-            attrs[NSFontAttributeName] = body_font;
-            attrs[NSForegroundColorAttributeName] = txt_primary;
+    if (g_diff_is_notice) {
+        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:g_diff_notice_message
+                                                                    attributes:@{
+                                                                        NSFontAttributeName: body_font,
+                                                                        NSForegroundColorAttributeName: txt_primary,
+                                                                    }]];
+    } else {
+        for (NSDictionary *seg in page_segments) {
+            uint8_t kind = [seg[@"kind"] unsignedCharValue];
+            NSString *txt = seg[@"text"];
+            NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+            if (kind == 1) {
+                attrs[NSFontAttributeName] = body_font;
+                attrs[NSForegroundColorAttributeName] = del_fg;
+                attrs[NSBackgroundColorAttributeName] = del_bg;
+                attrs[NSStrikethroughStyleAttributeName] = @(NSUnderlineStyleSingle);
+                attrs[NSStrikethroughColorAttributeName] = del_fg;
+            } else if (kind == 2) {
+                attrs[NSFontAttributeName] = ins_font;
+                attrs[NSForegroundColorAttributeName] = ins_fg;
+                attrs[NSBackgroundColorAttributeName] = ins_bg;
+            } else if (kind == 3) {
+                attrs[NSFontAttributeName] = body_font;
+                attrs[NSForegroundColorAttributeName] = txt_muted;
+            } else {
+                attrs[NSFontAttributeName] = body_font;
+                attrs[NSForegroundColorAttributeName] = txt_primary;
+            }
+            [attr appendAttributedString:[[NSAttributedString alloc] initWithString:txt attributes:attrs]];
         }
-        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:txt attributes:attrs]];
     }
 
     const CGFloat pad_x = 14.0;
@@ -1399,19 +1421,31 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
     const CGFloat header_h = 22.0;
     const CGFloat gap_y = 8.0;
     const CGFloat max_panel_w = 520.0;
-    const CGFloat min_panel_w = (total_pages > 1) ? 350.0 : 330.0;
+    const CGFloat min_panel_w = g_diff_is_notice ? 300.0 : ((total_pages > 1) ? 350.0 : 330.0);
     const CGFloat max_body_w = max_panel_w - pad_x * 2.0;
 
-    NSString *title_str = (g_diff_change_count == 1) ? @"1 fix" : [NSString stringWithFormat:@"%zu fixes", g_diff_change_count];
+    NSString *title_str = g_diff_is_notice
+        ? g_diff_notice_title
+        : ((g_diff_change_count == 1) ? @"1 fix" : [NSString stringWithFormat:@"%zu fixes", g_diff_change_count]);
     NSTextField *hdr_lbl = [NSTextField labelWithString:title_str];
     [hdr_lbl setFont:[NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold]];
     [hdr_lbl setTextColor:txt_primary];
     [hdr_lbl sizeToFit];
 
+    NSTextField *undo_lbl = nil;
+    CGFloat undo_w = 0.0;
+    if (!g_diff_is_notice) {
+        undo_lbl = [NSTextField labelWithString:@"· Cmd+Z to undo"];
+        [undo_lbl setFont:[NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular]];
+        [undo_lbl setTextColor:txt_muted];
+        [undo_lbl sizeToFit];
+        undo_w = 6.0 + undo_lbl.frame.size.width;
+    }
+
     NSTextField *page_lbl = nil;
     CGFloat pager_lbl_w = 0.0;
     CGFloat pager_total_w = 0.0;
-    if (total_pages > 1) {
+    if (!g_diff_is_notice && total_pages > 1) {
         NSString *page_str = [NSString stringWithFormat:@"%lu/%lu", (unsigned long)(g_diff_page_index + 1), (unsigned long)total_pages];
         page_lbl = [NSTextField labelWithString:page_str];
         [page_lbl setFont:[NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]];
@@ -1420,7 +1454,9 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
         pager_lbl_w = fmax(page_lbl.frame.size.width + 6.0, 26.0);
         pager_total_w = 20.0 + 2.0 + pager_lbl_w + 2.0 + 20.0 + 8.0;
     }
-    CGFloat min_header_w = pad_x + 14.0 + hdr_lbl.frame.size.width + 10.0 + pager_total_w + 92.0 + 5.0 + 22.0 + 5.0 + 22.0 + pad_x;
+    CGFloat min_header_w = g_diff_is_notice
+        ? (pad_x + 14.0 + hdr_lbl.frame.size.width + 10.0 + 22.0 + pad_x)
+        : (pad_x + 14.0 + hdr_lbl.frame.size.width + undo_w + 10.0 + pager_total_w + 92.0 + 5.0 + 22.0 + 5.0 + 22.0 + pad_x);
 
     NSRect old_frame = (g_diff_panel != nil) ? [g_diff_panel frame] : NSZeroRect;
     NSRect caret_rc = NSZeroRect;
@@ -1482,7 +1518,7 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
 
     NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(pad_x, panel_h - pad_top - 15.0, 8.0, 8.0)];
     [dot setWantsLayer:YES];
-    dot.layer.backgroundColor = [dot_ready CGColor];
+    dot.layer.backgroundColor = [dot_col CGColor];
     dot.layer.cornerRadius = 4.0;
     [root addSubview:dot];
 
@@ -1504,77 +1540,79 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
     close_btn.frame = NSMakeRect(panel_w - pad_x - 22.0, panel_h - pad_top - header_h, 22.0, header_h);
     [root addSubview:close_btn];
 
-    NSButton *expand_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onExpand:)];
-    [expand_btn setBordered:NO];
-    [expand_btn setWantsLayer:YES];
-    expand_btn.layer.backgroundColor = [btn_bg CGColor];
-    expand_btn.layer.borderColor = [border_col CGColor];
-    expand_btn.layer.borderWidth = 1.0;
-    expand_btn.layer.cornerRadius = 5.0;
-    [expand_btn setToolTip:@"View full diff in window"];
-    NSFont *exp_font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
-    [expand_btn setAttributedTitle:make_centered_button_title(@"↗", exp_font, txt_muted)];
-    expand_btn.frame = NSMakeRect(NSMinX(close_btn.frame) - 5.0 - 22.0, panel_h - pad_top - header_h, 22.0, header_h);
-    [root addSubview:expand_btn];
+    if (!g_diff_is_notice) {
+        NSButton *expand_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onExpand:)];
+        [expand_btn setBordered:NO];
+        [expand_btn setWantsLayer:YES];
+        expand_btn.layer.backgroundColor = [btn_bg CGColor];
+        expand_btn.layer.borderColor = [border_col CGColor];
+        expand_btn.layer.borderWidth = 1.0;
+        expand_btn.layer.cornerRadius = 5.0;
+        [expand_btn setToolTip:@"View full diff in window"];
+        NSFont *exp_font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+        [expand_btn setAttributedTitle:make_centered_button_title(@"↗", exp_font, txt_muted)];
+        expand_btn.frame = NSMakeRect(NSMinX(close_btn.frame) - 5.0 - 22.0, panel_h - pad_top - header_h, 22.0, header_h);
+        [root addSubview:expand_btn];
 
-    NSFont *copy_font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-    g_diff_btn_fg = txt_primary;
-    g_diff_btn_font = copy_font;
-    NSButton *copy_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onCopyOriginal:)];
-    [copy_btn setBordered:NO];
-    [copy_btn setWantsLayer:YES];
-    copy_btn.layer.backgroundColor = [btn_bg CGColor];
-    copy_btn.layer.borderColor = [border_col CGColor];
-    copy_btn.layer.borderWidth = 1.0;
-    copy_btn.layer.cornerRadius = 5.0;
-    NSString *copy_lbl = (g_diff_copied_until > 0.0) ? @"Copied!" : @"Copy original";
-    [copy_btn setAttributedTitle:make_centered_button_title(copy_lbl, copy_font, txt_primary)];
-    copy_btn.frame = NSMakeRect(NSMinX(expand_btn.frame) - 5.0 - 92.0, panel_h - pad_top - header_h, 92.0, header_h);
-    [root addSubview:copy_btn];
-    g_diff_copy_btn = copy_btn;
+        NSFont *copy_font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        g_diff_btn_fg = txt_primary;
+        g_diff_btn_font = copy_font;
+        NSButton *copy_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onCopyOriginal:)];
+        [copy_btn setBordered:NO];
+        [copy_btn setWantsLayer:YES];
+        copy_btn.layer.backgroundColor = [btn_bg CGColor];
+        copy_btn.layer.borderColor = [border_col CGColor];
+        copy_btn.layer.borderWidth = 1.0;
+        copy_btn.layer.cornerRadius = 5.0;
+        NSString *copy_lbl = (g_diff_copied_until > 0.0) ? @"Copied!" : @"Copy original";
+        [copy_btn setAttributedTitle:make_centered_button_title(copy_lbl, copy_font, txt_primary)];
+        copy_btn.frame = NSMakeRect(NSMinX(expand_btn.frame) - 5.0 - 92.0, panel_h - pad_top - header_h, 92.0, header_h);
+        [root addSubview:copy_btn];
+        g_diff_copy_btn = copy_btn;
 
-    if (total_pages > 1 && page_lbl != nil) {
-        NSFont *nav_font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
-        NSButton *next_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onNextPage:)];
-        [next_btn setBordered:NO];
-        [next_btn setWantsLayer:YES];
-        next_btn.layer.backgroundColor = [btn_bg CGColor];
-        next_btn.layer.borderColor = [border_col CGColor];
-        next_btn.layer.borderWidth = 1.0;
-        next_btn.layer.cornerRadius = 5.0;
-        NSColor *next_fg = (g_diff_page_index + 1 < total_pages) ? txt_primary : txt_muted;
-        [next_btn setAttributedTitle:make_centered_button_title(@"›", nav_font, next_fg)];
-        next_btn.frame = NSMakeRect(NSMinX(copy_btn.frame) - 8.0 - 20.0, panel_h - pad_top - header_h, 20.0, header_h);
-        [root addSubview:next_btn];
+        CGFloat left_controls_x = NSMinX(copy_btn.frame);
+        if (total_pages > 1 && page_lbl != nil) {
+            NSFont *nav_font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+            NSButton *next_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onNextPage:)];
+            [next_btn setBordered:NO];
+            [next_btn setWantsLayer:YES];
+            next_btn.layer.backgroundColor = [btn_bg CGColor];
+            next_btn.layer.borderColor = [border_col CGColor];
+            next_btn.layer.borderWidth = 1.0;
+            next_btn.layer.cornerRadius = 5.0;
+            NSColor *next_fg = (g_diff_page_index + 1 < total_pages) ? txt_primary : txt_muted;
+            [next_btn setAttributedTitle:make_centered_button_title(@"›", nav_font, next_fg)];
+            next_btn.frame = NSMakeRect(NSMinX(copy_btn.frame) - 8.0 - 20.0, panel_h - pad_top - header_h, 20.0, header_h);
+            [root addSubview:next_btn];
 
-        NSRect prc = page_lbl.frame;
-        prc.origin.x = NSMinX(next_btn.frame) - 2.0 - pager_lbl_w + (pager_lbl_w - prc.size.width) * 0.5;
-        prc.origin.y = panel_h - pad_top - header_h + (header_h - prc.size.height) * 0.5;
-        page_lbl.frame = prc;
-        [root addSubview:page_lbl];
+            NSRect prc = page_lbl.frame;
+            prc.origin.x = NSMinX(next_btn.frame) - 2.0 - pager_lbl_w + (pager_lbl_w - prc.size.width) * 0.5;
+            prc.origin.y = panel_h - pad_top - header_h + (header_h - prc.size.height) * 0.5;
+            page_lbl.frame = prc;
+            [root addSubview:page_lbl];
 
-        NSButton *prev_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onPrevPage:)];
-        [prev_btn setBordered:NO];
-        [prev_btn setWantsLayer:YES];
-        prev_btn.layer.backgroundColor = [btn_bg CGColor];
-        prev_btn.layer.borderColor = [border_col CGColor];
-        prev_btn.layer.borderWidth = 1.0;
-        prev_btn.layer.cornerRadius = 5.0;
-        NSColor *prev_fg = (g_diff_page_index > 0) ? txt_primary : txt_muted;
-        [prev_btn setAttributedTitle:make_centered_button_title(@"‹", nav_font, prev_fg)];
-        prev_btn.frame = NSMakeRect(NSMinX(next_btn.frame) - 2.0 - pager_lbl_w - 2.0 - 20.0, panel_h - pad_top - header_h, 20.0, header_h);
-        [root addSubview:prev_btn];
-    } else {
-        NSTextField *undo_lbl = [NSTextField labelWithString:@"· Cmd+Z to undo"];
-        [undo_lbl setFont:[NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular]];
-        [undo_lbl setTextColor:txt_muted];
-        [undo_lbl sizeToFit];
-        NSRect urc = undo_lbl.frame;
-        urc.origin.x = NSMaxX(hrc) + 6.0;
-        urc.origin.y = panel_h - pad_top - header_h + (header_h - urc.size.height) * 0.5;
-        if (NSMaxX(urc) < NSMinX(copy_btn.frame) - 6.0) {
-            undo_lbl.frame = urc;
-            [root addSubview:undo_lbl];
+            NSButton *prev_btn = [NSButton buttonWithTitle:@"" target:g_diff_target action:@selector(onPrevPage:)];
+            [prev_btn setBordered:NO];
+            [prev_btn setWantsLayer:YES];
+            prev_btn.layer.backgroundColor = [btn_bg CGColor];
+            prev_btn.layer.borderColor = [border_col CGColor];
+            prev_btn.layer.borderWidth = 1.0;
+            prev_btn.layer.cornerRadius = 5.0;
+            NSColor *prev_fg = (g_diff_page_index > 0) ? txt_primary : txt_muted;
+            [prev_btn setAttributedTitle:make_centered_button_title(@"‹", nav_font, prev_fg)];
+            prev_btn.frame = NSMakeRect(NSMinX(next_btn.frame) - 2.0 - pager_lbl_w - 2.0 - 20.0, panel_h - pad_top - header_h, 20.0, header_h);
+            [root addSubview:prev_btn];
+            left_controls_x = NSMinX(prev_btn.frame);
+        }
+
+        if (undo_lbl != nil) {
+            NSRect urc = undo_lbl.frame;
+            urc.origin.x = NSMaxX(hrc) + 6.0;
+            urc.origin.y = panel_h - pad_top - header_h + (header_h - urc.size.height) * 0.5;
+            if (NSMaxX(urc) < left_controls_x - 6.0) {
+                undo_lbl.frame = urc;
+                [root addSubview:undo_lbl];
+            }
         }
     }
 
@@ -1621,6 +1659,49 @@ static void rebuild_diff_popup_content_on_main(bool preserve_origin) {
     y = fmax(vis.origin.y + margin, fmin(y, max_y));
 
     [g_diff_panel setFrame:NSMakeRect(x, y, panel_w, panel_h) display:YES];
+}
+
+static void present_diff_popup_on_main(void) {
+    rebuild_diff_popup_content_on_main(false);
+    if (g_diff_panel == nil) {
+        return;
+    }
+    [g_diff_panel orderFrontRegardless];
+
+    g_diff_shown_at = [[NSProcessInfo processInfo] systemUptime];
+    g_diff_last_tick = g_diff_shown_at;
+
+    if (g_hotkey_handler_ref != NULL) {
+        EventHotKeyID esc_hk_id = {kHotkeySignature, kDiffEscHotkeyId};
+        EventHotKeyRef esc_ref = NULL;
+        if (RegisterEventHotKey((UInt32)kVK_Escape, 0, esc_hk_id, GetApplicationEventTarget(), 0, &esc_ref) == noErr) {
+            g_diff_esc_hotkey_ref = esc_ref;
+        }
+    }
+
+    g_diff_event_monitor = [NSEvent
+        addGlobalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+                                      handler:^(NSEvent *event) {
+                                          if (g_diff_panel == nil || ![g_diff_panel isVisible]) {
+                                              return;
+                                          }
+                                          if (event.type == NSEventTypeKeyDown) {
+                                              if (([[NSProcessInfo processInfo] systemUptime] - g_diff_shown_at) >= 0.40) {
+                                                  dismiss_diff_popup_on_main();
+                                              }
+                                          } else {
+                                              NSPoint loc = [NSEvent mouseLocation];
+                                              if (!NSPointInRect(loc, [g_diff_panel frame])) {
+                                                  dismiss_diff_popup_on_main();
+                                              }
+                                          }
+                                      }];
+
+    g_diff_timer = [NSTimer scheduledTimerWithTimeInterval:0.06
+                                                    target:g_diff_target
+                                                  selector:@selector(onTimer:)
+                                                  userInfo:nil
+                                                   repeats:YES];
 }
 
 void macos_diff_popup_show(
@@ -1680,6 +1761,7 @@ void macos_diff_popup_show(
             if (g_diff_target == nil) {
                 g_diff_target = [[LlmGrammarlyDiffPopupTarget alloc] init];
             }
+            g_diff_is_notice = false;
             g_diff_pages = copied_pages;
             g_diff_page_index = 0;
             g_diff_change_count = change_count;
@@ -1693,46 +1775,63 @@ void macos_diff_popup_show(
             g_diff_last_wheel_flip = 0.0;
             g_diff_source_pid = source_pid;
 
-            rebuild_diff_popup_content_on_main(false);
-            if (g_diff_panel == nil) {
+            present_diff_popup_on_main();
+        });
+    }
+}
+
+void macos_diff_popup_show_notice(
+    uint8_t tone,
+    const char *title_utf8,
+    const char *message_utf8,
+    uint64_t duration_ms,
+    bool dark_mode,
+    int32_t source_pid
+) {
+    @autoreleasepool {
+        NSString *copied_title = (title_utf8 != NULL)
+            ? [NSString stringWithUTF8String:title_utf8]
+            : @"";
+        NSString *copied_message = (message_utf8 != NULL)
+            ? [NSString stringWithUTF8String:message_utf8]
+            : @"";
+        if (copied_title == nil) {
+            copied_title = @"";
+        }
+        if (copied_message == nil) {
+            copied_message = @"";
+        }
+        if (copied_title.length == 0 && copied_message.length == 0) {
+            return;
+        }
+
+        run_on_main_async(^{
+            if (atomic_load(&g_shutting_down)) {
                 return;
             }
-            [g_diff_panel orderFrontRegardless];
+            dismiss_diff_popup_on_main();
 
-            g_diff_shown_at = [[NSProcessInfo processInfo] systemUptime];
-            g_diff_last_tick = g_diff_shown_at;
-
-            if (g_hotkey_handler_ref != NULL) {
-                EventHotKeyID esc_hk_id = {kHotkeySignature, kDiffEscHotkeyId};
-                EventHotKeyRef esc_ref = NULL;
-                if (RegisterEventHotKey((UInt32)kVK_Escape, 0, esc_hk_id, GetApplicationEventTarget(), 0, &esc_ref) == noErr) {
-                    g_diff_esc_hotkey_ref = esc_ref;
-                }
+            if (g_diff_target == nil) {
+                g_diff_target = [[LlmGrammarlyDiffPopupTarget alloc] init];
             }
+            g_diff_is_notice = true;
+            g_diff_notice_tone = tone;
+            g_diff_notice_title = copied_title;
+            g_diff_notice_message = copied_message;
+            g_diff_pages = nil;
+            g_diff_page_index = 0;
+            g_diff_change_count = 0;
+            g_diff_dark_mode = dark_mode;
+            g_diff_original = @"";
+            g_diff_has_timer = (duration_ms > 0);
+            g_diff_remaining_ms = duration_ms;
+            g_diff_was_hovered = false;
+            g_diff_copied_until = 0.0;
+            g_diff_scroll_accum = 0.0;
+            g_diff_last_wheel_flip = 0.0;
+            g_diff_source_pid = source_pid;
 
-            g_diff_event_monitor = [NSEvent
-                addGlobalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
-                                              handler:^(NSEvent *event) {
-                                                  if (g_diff_panel == nil || ![g_diff_panel isVisible]) {
-                                                      return;
-                                                  }
-                                                  if (event.type == NSEventTypeKeyDown) {
-                                                      if (([[NSProcessInfo processInfo] systemUptime] - g_diff_shown_at) >= 0.40) {
-                                                          dismiss_diff_popup_on_main();
-                                                      }
-                                                  } else {
-                                                      NSPoint loc = [NSEvent mouseLocation];
-                                                      if (!NSPointInRect(loc, [g_diff_panel frame])) {
-                                                          dismiss_diff_popup_on_main();
-                                                      }
-                                                  }
-                                              }];
-
-            g_diff_timer = [NSTimer scheduledTimerWithTimeInterval:0.06
-                                                            target:g_diff_target
-                                                          selector:@selector(onTimer:)
-                                                          userInfo:nil
-                                                           repeats:YES];
+            present_diff_popup_on_main();
         });
     }
 }
