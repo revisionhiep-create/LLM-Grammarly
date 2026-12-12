@@ -1,13 +1,15 @@
 use eframe::egui;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::config::{
-    local_model_path, model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode,
-    DiffPopupDismiss, HotkeyBinding,
+    local_model_path, model_path_supports_rewrite_clarity, model_path_supports_wrong_word_fix,
+    normalize_model_url, ComputeMode, DiffPopupDismiss, HotkeyBinding,
 };
 use crate::diff_popup::{
     build_paragraph_diffs, format_skipped_popup_message, format_token_limit_popup_message,
@@ -35,12 +37,20 @@ pub enum AppPhase {
     Fixing {
         backend_desc: String,
     },
+    Standby,
     Unloading,
 }
 
 impl AppPhase {
     pub fn is_on(&self) -> bool {
         matches!(self, AppPhase::On { .. } | AppPhase::Fixing { .. })
+    }
+
+    pub fn is_armed(&self) -> bool {
+        matches!(
+            self,
+            AppPhase::On { .. } | AppPhase::Fixing { .. } | AppPhase::Standby
+        )
     }
 
     pub fn is_busy(&self) -> bool {
@@ -54,6 +64,8 @@ impl AppPhase {
     }
 }
 
+pub const MAX_FIX_HISTORY: usize = 15;
+
 #[derive(Debug, Clone)]
 pub struct LastFixDiff {
     pub original: String,
@@ -62,6 +74,7 @@ pub struct LastFixDiff {
     pub elapsed_ms: u128,
     pub paragraphs: Vec<(usize, Vec<DiffOp>, usize)>,
     pub total_paragraphs: usize,
+    pub is_rewrite: bool,
 }
 
 pub struct SharedState {
@@ -77,9 +90,28 @@ pub struct SharedState {
     pub hotkey_revert: Option<HotkeyBinding>,
     pub toggle_power_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub toggle_highlight_hotkey_revert: Option<Option<HotkeyBinding>>,
+    pub rewrite_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub highlight_sync: Option<bool>,
-    pub last_fix: Option<LastFixDiff>,
+    pub wrong_words_sync: Option<bool>,
+    pub fix_history: VecDeque<LastFixDiff>,
+    pub fix_history_version: u64,
     pub open_last_fix_panel: bool,
+    pub open_settings_panel: bool,
+}
+
+impl SharedState {
+    pub fn push_fix_history(&mut self, entry: LastFixDiff) {
+        self.fix_history.push_front(entry);
+        while self.fix_history.len() > MAX_FIX_HISTORY {
+            self.fix_history.pop_back();
+        }
+        self.fix_history_version = self.fix_history_version.wrapping_add(1);
+    }
+
+    pub fn clear_fix_history(&mut self) {
+        self.fix_history.clear();
+        self.fix_history_version = self.fix_history_version.wrapping_add(1);
+    }
 }
 
 impl Default for SharedState {
@@ -97,9 +129,13 @@ impl Default for SharedState {
             hotkey_revert: None,
             toggle_power_hotkey_revert: None,
             toggle_highlight_hotkey_revert: None,
+            rewrite_hotkey_revert: None,
             highlight_sync: None,
-            last_fix: None,
+            wrong_words_sync: None,
+            fix_history: VecDeque::new(),
+            fix_history_version: 0,
             open_last_fix_panel: false,
+            open_settings_panel: false,
         }
     }
 }
@@ -113,6 +149,11 @@ pub enum CtrlCmd {
     UpdateHotkey(HotkeyBinding),
     UpdateTogglePowerHotkey(Option<HotkeyBinding>),
     UpdateToggleHighlightHotkey(Option<HotkeyBinding>),
+    UpdateRewriteHotkey(Option<HotkeyBinding>),
+    UpdateIdleUnload(u32),
+    ToggleHighlightMode,
+    ToggleWrongWords,
+    OpenSettings,
     ShowWindow,
     OpenLastFixDiff,
     Quit,
@@ -150,6 +191,10 @@ pub fn notify_highlight_mode(shell: &ShellBridge, highlighted_only: bool, app_is
 }
 
 #[allow(clippy::too_many_arguments)]
+fn should_disarm_hotkeys_for_download(phase: &AppPhase) -> bool {
+    phase.is_armed()
+}
+
 pub fn controller_loop(
     rx: Receiver<CtrlCmd>,
     tx: Sender<CtrlCmd>,
@@ -160,8 +205,13 @@ pub fn controller_loop(
     shared_hotkey: Arc<Mutex<HotkeyBinding>>,
     initial_power_hotkey: Option<HotkeyBinding>,
     initial_highlight_hotkey: Option<HotkeyBinding>,
+    initial_rewrite_hotkey: Option<HotkeyBinding>,
     shared_highlighted_only: Arc<AtomicBool>,
+    shared_fix_wrong_words: Arc<AtomicBool>,
     shared_model_supports_wrong_words: Arc<AtomicBool>,
+    shared_model_supports_rewrite_clarity: Arc<AtomicBool>,
+    shared_standby: Arc<AtomicBool>,
+    shared_idle_unload_minutes: Arc<AtomicU32>,
     shared_show_notifications: Arc<AtomicBool>,
     shared_show_diff_popup: Arc<AtomicBool>,
     shared_diff_popup_dismiss: Arc<AtomicU32>,
@@ -179,6 +229,7 @@ pub fn controller_loop(
         ctx_expand.request_repaint();
     }));
     let mut registered_hotkey = *shared_hotkey.lock().unwrap();
+    let mut registered_rewrite_hotkey = initial_rewrite_hotkey;
     let mut registered_power_hotkey = initial_power_hotkey;
     if let Some(hk) = initial_power_hotkey {
         if let Err(e) = hotkey.set_toggle_power(Some(hk)) {
@@ -197,6 +248,19 @@ pub fn controller_loop(
             s.error = Some(e.to_string());
         }
     }
+
+    if let Some(sh) = shell.as_ref() {
+        sh.sync_toggles(
+            shared_highlighted_only.load(Ordering::Relaxed),
+            shared_fix_wrong_words.load(Ordering::Relaxed),
+            shared_model_supports_wrong_words.load(Ordering::Relaxed),
+        );
+    }
+
+    let mut fixing_pill_pending: Option<(Instant, isize, &'static str)> = None;
+    let mut fixing_pill_visible = false;
+    let mut last_activity = Instant::now();
+    let mut pending_wake_reply: Option<Sender<anyhow::Result<()>>> = None;
 
     let sync_shell = |is_on: bool, is_busy: bool, progress: Option<TaskbarProgress>| {
         if let Some(sh) = shell.as_ref() {
@@ -321,7 +385,94 @@ pub fn controller_loop(
         }
     };
 
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        let now = Instant::now();
+        let idle_mins = shared_idle_unload_minutes.load(Ordering::Relaxed);
+        let idle_deadline = if idle_mins > 0 {
+            let is_idle_ready = matches!(state.lock().unwrap().phase, AppPhase::On { .. });
+            if is_idle_ready {
+                Some(last_activity + Duration::from_secs(u64::from(idle_mins) * 60))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let next_deadline = match (fixing_pill_pending.map(|(t, _, _)| t), idle_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let cmd = match next_deadline {
+            Some(dl) => {
+                let wait = dl.saturating_duration_since(now);
+                match rx.recv_timeout(wait) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let now_t = Instant::now();
+                        if let Some((pill_at, source_window, label)) = fixing_pill_pending {
+                            if now_t >= pill_at {
+                                fixing_pill_pending = None;
+                                if shared_show_diff_popup.load(Ordering::Relaxed)
+                                    && source_window != 0
+                                {
+                                    diff_popup.show_notice(
+                                        PopupNoticeTone::Warning,
+                                        label,
+                                        "Working locally...",
+                                        30_000,
+                                        shared_dark_mode.load(Ordering::Relaxed),
+                                        source_window,
+                                        DiffPopupDismiss::Never,
+                                    );
+                                    fixing_pill_visible = true;
+                                }
+                            }
+                        }
+                        if let Some(idle_at) = idle_deadline {
+                            if now_t >= idle_at {
+                                if doc_review_busy.load(Ordering::Relaxed) {
+                                    last_activity = now_t;
+                                } else {
+                                    let was_on = {
+                                        let s = state.lock().unwrap();
+                                        matches!(s.phase, AppPhase::On { .. })
+                                    };
+                                    if was_on {
+                                        diff_popup.dismiss();
+                                        fixing_pill_visible = false;
+                                        llm.unload();
+                                        shared_standby.store(true, Ordering::SeqCst);
+                                        if let Some(sh) = shell.as_ref() {
+                                            sh.set_standby(true);
+                                        }
+                                        {
+                                            let mut s = state.lock().unwrap();
+                                            s.phase = AppPhase::Standby;
+                                            s.active_model_path = None;
+                                            s.active_compute_mode = None;
+                                            s.notice =
+                                                "Standby · Memory free (press hotkey to wake)"
+                                                    .to_string();
+                                        }
+                                        sync_shell(false, false, Some(TaskbarProgress::None));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+
         match cmd {
             CtrlCmd::ToggleOnOff => {
                 if doc_review_busy.load(Ordering::Relaxed) {
@@ -347,9 +498,12 @@ pub fn controller_loop(
                 }
             }
             CtrlCmd::TurnOn(raw_url, storage_dir, compute_mode) => {
-                let can_start = {
+                let (can_start, was_standby) = {
                     let s = state.lock().unwrap();
-                    matches!(s.phase, AppPhase::Off)
+                    (
+                        matches!(s.phase, AppPhase::Off | AppPhase::Standby),
+                        matches!(s.phase, AppPhase::Standby),
+                    )
                 };
                 if !can_start {
                     continue;
@@ -362,6 +516,13 @@ pub fn controller_loop(
                         continue;
                     }
                 };
+                if was_standby {
+                    hotkey.disable();
+                }
+                shared_standby.store(false, Ordering::SeqCst);
+                if let Some(sh) = shell.as_ref() {
+                    sh.set_standby(false);
+                }
                 start_normalized_download(
                     norm,
                     storage_dir,
@@ -381,24 +542,39 @@ pub fn controller_loop(
                     ctx.request_repaint();
                     continue;
                 }
-                let was_on = {
+                let (should_off, was_standby) = {
                     let mut s = state.lock().unwrap();
-                    if !s.phase.is_on() {
-                        false
-                    } else {
+                    if matches!(s.phase, AppPhase::Standby) {
+                        s.phase = AppPhase::Unloading;
+                        s.notice = "Turning off...".to_string();
+                        (true, true)
+                    } else if s.phase.is_on() {
                         s.phase = AppPhase::Unloading;
                         s.notice = "Unloading model...".to_string();
-                        true
+                        (true, false)
+                    } else {
+                        (false, false)
                     }
                 };
-                if !was_on {
+                if !should_off {
                     continue;
+                }
+                fixing_pill_pending = None;
+                fixing_pill_visible = false;
+                if let Some(reply) = pending_wake_reply.take() {
+                    let _ = reply.send(Err(anyhow::anyhow!("Cancelled")));
                 }
                 sync_shell(false, true, Some(TaskbarProgress::Indeterminate));
 
                 diff_popup.dismiss();
                 hotkey.disable();
-                llm.unload();
+                shared_standby.store(false, Ordering::SeqCst);
+                if let Some(sh) = shell.as_ref() {
+                    sh.set_standby(false);
+                }
+                if !was_standby {
+                    llm.unload();
+                }
 
                 {
                     let mut s = state.lock().unwrap();
@@ -408,7 +584,7 @@ pub fn controller_loop(
                     s.notice = "Memory free".to_string();
                 }
                 sync_shell(false, false, Some(TaskbarProgress::None));
-                if shared_show_notifications.load(Ordering::Relaxed) {
+                if !was_standby && shared_show_notifications.load(Ordering::Relaxed) {
                     if let Some(sh) = shell.as_ref() {
                         sh.notify("LLM Grammarly — Off", "Turned off · Memory free", false);
                     }
@@ -421,7 +597,7 @@ pub fn controller_loop(
                     ctx.request_repaint();
                     continue;
                 }
-                let (is_on, is_busy, prev_backend_desc) = {
+                let (is_on, is_armed, is_busy, prev_backend_desc) = {
                     let s = state.lock().unwrap();
                     let bd = match &s.phase {
                         AppPhase::On { backend_desc } | AppPhase::Fixing { backend_desc } => {
@@ -429,7 +605,12 @@ pub fn controller_loop(
                         }
                         _ => None,
                     };
-                    (s.phase.is_on(), s.phase.is_busy(), bd)
+                    (
+                        s.phase.is_on(),
+                        should_disarm_hotkeys_for_download(&s.phase),
+                        s.phase.is_busy(),
+                        bd,
+                    )
                 };
                 if is_busy {
                     continue;
@@ -442,8 +623,12 @@ pub fn controller_loop(
                         continue;
                     }
                 };
-                if is_on {
+                if is_armed {
                     hotkey.disable();
+                    shared_standby.store(false, Ordering::SeqCst);
+                    if let Some(sh) = shell.as_ref() {
+                        sh.set_standby(false);
+                    }
                 }
                 start_normalized_download(
                     norm,
@@ -464,11 +649,11 @@ pub fn controller_loop(
                 }
             }
             CtrlCmd::UpdateHotkey(new_binding) => {
-                let (is_on, is_busy) = {
+                let (is_armed, is_on, is_busy) = {
                     let s = state.lock().unwrap();
-                    (s.phase.is_on(), s.phase.is_busy())
+                    (s.phase.is_armed(), s.phase.is_on(), s.phase.is_busy())
                 };
-                if is_on {
+                if is_armed {
                     match hotkey.enable(new_binding) {
                         Ok(()) => {
                             registered_hotkey = new_binding;
@@ -477,18 +662,17 @@ pub fn controller_loop(
                             }
                             {
                                 let mut s = state.lock().unwrap();
-                                let backend_desc = match &s.phase {
-                                    AppPhase::On { backend_desc }
-                                    | AppPhase::Fixing { backend_desc } => backend_desc.clone(),
-                                    _ => "Model".to_string(),
-                                };
                                 s.error = None;
-                                s.notice = format!(
-                                    "{backend_desc} · Ready ({})",
-                                    new_binding.display_label()
-                                );
+                                if let AppPhase::On { backend_desc }
+                                | AppPhase::Fixing { backend_desc } = &s.phase
+                                {
+                                    s.notice = format!(
+                                        "{backend_desc} · Ready ({})",
+                                        new_binding.display_label()
+                                    );
+                                }
                             }
-                            sync_shell(true, is_busy, None);
+                            sync_shell(is_on, is_busy, None);
                         }
                         Err(e) => {
                             let _ = hotkey.enable(registered_hotkey);
@@ -500,7 +684,7 @@ pub fn controller_loop(
                             if let Some(sh) = shell.as_ref() {
                                 sh.set_hotkey_label(registered_hotkey.display_label());
                             }
-                            sync_shell(true, is_busy, None);
+                            sync_shell(is_on, is_busy, None);
                         }
                     }
                 } else {
@@ -542,6 +726,75 @@ pub fn controller_loop(
                         ctx.request_repaint();
                     }
                 }
+            }
+            CtrlCmd::UpdateRewriteHotkey(next_binding) => {
+                let is_armed = state.lock().unwrap().phase.is_armed();
+                if is_armed {
+                    match hotkey.set_rewrite(next_binding) {
+                        Ok(()) => {
+                            registered_rewrite_hotkey = next_binding;
+                            state.lock().unwrap().error = None;
+                            ctx.request_repaint();
+                        }
+                        Err(e) => {
+                            let _ = hotkey.set_rewrite(registered_rewrite_hotkey);
+                            let mut s = state.lock().unwrap();
+                            s.rewrite_hotkey_revert = Some(registered_rewrite_hotkey);
+                            s.error = Some(e.to_string());
+                            ctx.request_repaint();
+                        }
+                    }
+                } else {
+                    registered_rewrite_hotkey = next_binding;
+                    state.lock().unwrap().error = None;
+                    ctx.request_repaint();
+                }
+            }
+            CtrlCmd::UpdateIdleUnload(minutes) => {
+                shared_idle_unload_minutes.store(minutes, Ordering::Relaxed);
+                last_activity = Instant::now();
+            }
+            CtrlCmd::ToggleHighlightMode => {
+                let _ = tx.send(CtrlCmd::Hotkey(HotkeyEvent::ToggleHighlightRequested));
+            }
+            CtrlCmd::ToggleWrongWords => {
+                if !shared_model_supports_wrong_words.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let next = !shared_fix_wrong_words.load(Ordering::Relaxed);
+                shared_fix_wrong_words.store(next, Ordering::Relaxed);
+                if let Some(sh) = shell.as_ref() {
+                    sh.sync_toggles(
+                        shared_highlighted_only.load(Ordering::Relaxed),
+                        next,
+                        true,
+                    );
+                }
+                {
+                    let mut s = state.lock().unwrap();
+                    s.wrong_words_sync = Some(next);
+                    let mode_msg = if next {
+                        "Fix wrong words (context) on"
+                    } else {
+                        "Fix wrong words (context) off"
+                    };
+                    s.notice = match &s.phase {
+                        AppPhase::On { backend_desc } | AppPhase::Fixing { backend_desc } => {
+                            format!("{backend_desc} · {mode_msg}")
+                        }
+                        AppPhase::Standby => format!("Standby · {mode_msg}"),
+                        AppPhase::Off => format!("{mode_msg} · Memory free"),
+                        _ => mode_msg.to_string(),
+                    };
+                }
+                ctx.request_repaint();
+            }
+            CtrlCmd::OpenSettings => {
+                state.lock().unwrap().open_settings_panel = true;
+                if let Some(sh) = shell.as_ref() {
+                    sh.show_window();
+                }
+                ctx.request_repaint();
             }
             CtrlCmd::DownloadProgress { progress } => {
                 {
@@ -608,6 +861,9 @@ pub fn controller_loop(
                                 match hotkey.enable(active_hk) {
                                     Ok(()) => {
                                         registered_hotkey = active_hk;
+                                        if let Some(rb) = registered_rewrite_hotkey {
+                                            let _ = hotkey.set_rewrite(Some(rb));
+                                        }
                                         {
                                             let mut s = state.lock().unwrap();
                                             let backend_desc = prev_backend_desc
@@ -655,7 +911,11 @@ pub fn controller_loop(
                 compute_mode,
                 res,
             } => {
+                let wake_reply = pending_wake_reply.take();
                 if state.lock().unwrap().force_quit {
+                    if let Some(r) = wake_reply {
+                        let _ = r.send(Err(anyhow::anyhow!("App is quitting")));
+                    }
                     llm.unload();
                     continue;
                 }
@@ -664,20 +924,47 @@ pub fn controller_loop(
                     Ok(info) => match hotkey.enable(active_hk) {
                         Ok(()) => {
                             registered_hotkey = active_hk;
+                            shared_standby.store(false, Ordering::SeqCst);
+                            last_activity = Instant::now();
                             if let Some(sh) = shell.as_ref() {
                                 sh.set_hotkey_label(active_hk.display_label());
+                                sh.set_standby(false);
+                            }
+                            let supports_wrong = model_path_supports_wrong_word_fix(&dest);
+                            let supports_rewrite = model_path_supports_rewrite_clarity(&dest);
+                            shared_model_supports_wrong_words
+                                .store(supports_wrong, Ordering::Relaxed);
+                            shared_model_supports_rewrite_clarity
+                                .store(supports_rewrite, Ordering::Relaxed);
+                            if let Some(sh) = shell.as_ref() {
+                                sh.sync_toggles(
+                                    shared_highlighted_only.load(Ordering::Relaxed),
+                                    shared_fix_wrong_words.load(Ordering::Relaxed),
+                                    supports_wrong,
+                                );
+                            }
+                            let mut rewrite_err: Option<String> = None;
+                            if let Some(rb) = registered_rewrite_hotkey {
+                                if let Err(e) = hotkey.set_rewrite(Some(rb)) {
+                                    registered_rewrite_hotkey = None;
+                                    rewrite_err = Some(e.to_string());
+                                }
+                            } else {
+                                let _ = hotkey.set_rewrite(None);
                             }
                             {
-                                let supports_wrong = model_path_supports_wrong_word_fix(&dest);
-                                shared_model_supports_wrong_words
-                                    .store(supports_wrong, Ordering::Relaxed);
                                 let mut s = state.lock().unwrap();
                                 s.phase = AppPhase::On {
                                     backend_desc: info.backend_desc.clone(),
                                 };
                                 s.active_model_path = Some(dest);
                                 s.active_compute_mode = Some(compute_mode);
-                                s.error = None;
+                                if let Some(re) = rewrite_err {
+                                    s.rewrite_hotkey_revert = Some(None);
+                                    s.error = Some(re);
+                                } else {
+                                    s.error = None;
+                                }
                                 s.notice = format!(
                                     "{} · Ready ({})",
                                     info.backend_desc,
@@ -685,7 +972,9 @@ pub fn controller_loop(
                                 );
                             }
                             sync_shell(true, false, Some(TaskbarProgress::None));
-                            if shared_show_notifications.load(Ordering::Relaxed) {
+                            if let Some(r) = wake_reply {
+                                let _ = r.send(Ok(()));
+                            } else if shared_show_notifications.load(Ordering::Relaxed) {
                                 if let Some(sh) = shell.as_ref() {
                                     let hl = shared_highlighted_only.load(Ordering::Relaxed);
                                     let mode = if hl {
@@ -703,40 +992,142 @@ pub fn controller_loop(
                         }
                         Err(e) => {
                             llm.unload();
+                            shared_standby.store(false, Ordering::SeqCst);
+                            if std::mem::take(&mut fixing_pill_visible) {
+                                diff_popup.dismiss();
+                            }
+                            if let Some(sh) = shell.as_ref() {
+                                sh.set_standby(false);
+                            }
+                            let msg = e.to_string();
                             {
                                 let mut s = state.lock().unwrap();
                                 s.phase = AppPhase::Off;
                                 s.active_model_path = None;
                                 s.active_compute_mode = None;
-                                s.error = Some(e.to_string());
+                                s.error = Some(msg.clone());
                                 s.notice = "Memory free".to_string();
+                            }
+                            if let Some(r) = wake_reply {
+                                let _ = r.send(Err(anyhow::anyhow!(msg)));
                             }
                             sync_shell(false, false, Some(TaskbarProgress::None));
                         }
                     },
                     Err(e) => {
+                        shared_standby.store(false, Ordering::SeqCst);
+                        if std::mem::take(&mut fixing_pill_visible) {
+                            diff_popup.dismiss();
+                        }
+                        if let Some(sh) = shell.as_ref() {
+                            sh.set_standby(false);
+                        }
+                        let msg = e.to_string();
                         {
                             let mut s = state.lock().unwrap();
                             s.phase = AppPhase::Off;
                             s.active_model_path = None;
                             s.active_compute_mode = None;
-                            s.error = Some(e.to_string());
+                            s.error = Some(msg.clone());
                             s.notice = "Memory free".to_string();
+                        }
+                        if let Some(r) = wake_reply {
+                            let _ = r.send(Err(anyhow::anyhow!(msg)));
                         }
                         sync_shell(false, false, Some(TaskbarProgress::None));
                     }
                 }
             }
             CtrlCmd::Hotkey(evt) => match evt {
-                HotkeyEvent::FixingStarted => {
+                HotkeyEvent::WakeRequested {
+                    source_window,
+                    reply,
+                } => {
+                    let is_standby = matches!(state.lock().unwrap().phase, AppPhase::Standby);
+                    let is_on = state.lock().unwrap().phase.is_on();
+                    if is_on {
+                        let _ = reply.send(Ok(()));
+                    } else if is_standby {
+                        let raw_url = shared_url.lock().unwrap().clone();
+                        let storage_dir = shared_dir.lock().unwrap().clone();
+                        let compute_mode = *shared_compute_mode.lock().unwrap();
+                        let dest = normalize_model_url(&raw_url)
+                            .ok()
+                            .map(|u| local_model_path(&storage_dir, &u));
+                        match dest {
+                            Some(path) if path.exists() => {
+                                if let Some(prev) = pending_wake_reply.take() {
+                                    let _ = prev.send(Err(anyhow::anyhow!("Superseded")));
+                                }
+                                pending_wake_reply = Some(reply);
+                                if shared_show_diff_popup.load(Ordering::Relaxed)
+                                    && source_window != 0
+                                {
+                                    diff_popup.show_notice(
+                                        PopupNoticeTone::Warning,
+                                        "Waking model...",
+                                        "Reloading local AI from standby...",
+                                        30_000,
+                                        shared_dark_mode.load(Ordering::Relaxed),
+                                        source_window,
+                                        DiffPopupDismiss::Never,
+                                    );
+                                    fixing_pill_visible = true;
+                                }
+                                spawn_loader(path, compute_mode, &state, &tx, &ctx);
+                            }
+                            _ => {
+                                shared_standby.store(false, Ordering::SeqCst);
+                                if let Some(sh) = shell.as_ref() {
+                                    sh.set_standby(false);
+                                }
+                                hotkey.disable();
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    s.phase = AppPhase::Off;
+                                    s.notice = "Memory free".to_string();
+                                }
+                                sync_shell(false, false, Some(TaskbarProgress::None));
+                                let _ = reply.send(Err(anyhow::anyhow!(
+                                    "Cached model file not found to wake from standby"
+                                )));
+                            }
+                        }
+                    } else {
+                        let _ = reply.send(Err(anyhow::anyhow!("Model is turned off")));
+                    }
+                }
+                HotkeyEvent::FixingStarted {
+                    source_window,
+                    is_rewrite,
+                } => {
+                    last_activity = Instant::now();
+                    if fixing_pill_visible {
+                        fixing_pill_visible = false;
+                    }
                     diff_popup.dismiss();
+                    if source_window != 0 && shared_show_diff_popup.load(Ordering::Relaxed) {
+                        let label = if is_rewrite {
+                            "Rewriting..."
+                        } else {
+                            "Fixing..."
+                        };
+                        fixing_pill_pending =
+                            Some((Instant::now() + Duration::from_millis(350), source_window, label));
+                    } else {
+                        fixing_pill_pending = None;
+                    }
                     let updated = {
                         let mut s = state.lock().unwrap();
                         if let AppPhase::On { backend_desc } = &s.phase {
                             s.phase = AppPhase::Fixing {
                                 backend_desc: backend_desc.clone(),
                             };
-                            s.notice = "Fixing text...".to_string();
+                            s.notice = if is_rewrite {
+                                "Rewriting text...".to_string()
+                            } else {
+                                "Fixing text...".to_string()
+                            };
                             true
                         } else {
                             false
@@ -752,7 +1143,11 @@ pub fn controller_loop(
                     original,
                     fixed,
                     source_window,
+                    is_rewrite,
                 } => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    let had_pill = std::mem::take(&mut fixing_pill_visible);
                     let updated = {
                         let mut s = state.lock().unwrap();
                         let backend_desc = match &s.phase {
@@ -767,7 +1162,11 @@ pub fn controller_loop(
                             };
                             let secs = (elapsed_ms as f64) / 1000.0;
                             s.notice = if changed {
-                                format!("{backend_desc} · Fixed in {secs:.2}s")
+                                if is_rewrite {
+                                    format!("{backend_desc} · Rewritten in {secs:.2}s")
+                                } else {
+                                    format!("{backend_desc} · Fixed in {secs:.2}s")
+                                }
                             } else {
                                 format!("{backend_desc} · No changes needed ({secs:.2}s)")
                             };
@@ -784,18 +1183,20 @@ pub fn controller_loop(
                         shared_diff_popup_dismiss.load(Ordering::Relaxed),
                     );
                     let dark_mode = shared_dark_mode.load(Ordering::Relaxed);
+                    let mut showed_replacement = false;
                     if changed {
                         if let (Some(orig), Some(fix)) = (original, fixed) {
                             let (paragraphs, total_paragraphs, change_count) =
                                 build_paragraph_diffs(&orig, &fix);
                             if !paragraphs.is_empty() {
-                                state.lock().unwrap().last_fix = Some(LastFixDiff {
+                                state.lock().unwrap().push_fix_history(LastFixDiff {
                                     original: orig.clone(),
                                     fixed: fix.clone(),
                                     change_count,
                                     elapsed_ms,
                                     paragraphs,
                                     total_paragraphs,
+                                    is_rewrite,
                                 });
                                 if show_popup {
                                     diff_popup.show(
@@ -805,6 +1206,7 @@ pub fn controller_loop(
                                         source_window,
                                         dismiss_mode,
                                     );
+                                    showed_replacement = true;
                                 }
                             } else if show_popup && source_window != 0 {
                                 diff_popup.show_notice(
@@ -816,6 +1218,7 @@ pub fn controller_loop(
                                     source_window,
                                     dismiss_mode,
                                 );
+                                showed_replacement = true;
                             }
                         }
                     } else if show_popup && source_window != 0 {
@@ -828,9 +1231,38 @@ pub fn controller_loop(
                             source_window,
                             dismiss_mode,
                         );
+                        showed_replacement = true;
+                    }
+                    if had_pill && !showed_replacement {
+                        diff_popup.dismiss();
                     }
                 }
-                HotkeyEvent::FixCopiedToClipboard { elapsed_ms } => {
+                HotkeyEvent::FixCopiedToClipboard {
+                    elapsed_ms,
+                    original,
+                    fixed,
+                    is_rewrite,
+                } => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    if std::mem::take(&mut fixing_pill_visible) {
+                        diff_popup.dismiss();
+                    }
+                    if let (Some(orig), Some(fix)) = (original, fixed) {
+                        let (paragraphs, total_paragraphs, change_count) =
+                            build_paragraph_diffs(&orig, &fix);
+                        if !paragraphs.is_empty() {
+                            state.lock().unwrap().push_fix_history(LastFixDiff {
+                                original: orig,
+                                fixed: fix,
+                                change_count,
+                                elapsed_ms,
+                                paragraphs,
+                                total_paragraphs,
+                                is_rewrite,
+                            });
+                        }
+                    }
                     let updated = {
                         let mut s = state.lock().unwrap();
                         let backend_desc = match &s.phase {
@@ -870,6 +1302,9 @@ pub fn controller_loop(
                     reason,
                     source_window,
                 } => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    let had_pill = std::mem::take(&mut fixing_pill_visible);
                     let updated = {
                         let mut s = state.lock().unwrap();
                         let backend_desc = match &s.phase {
@@ -908,6 +1343,8 @@ pub fn controller_loop(
                             source_window,
                             dismiss_mode,
                         );
+                    } else if had_pill {
+                        diff_popup.dismiss();
                     }
                     if shared_show_notifications.load(Ordering::Relaxed) {
                         if let Some(sh) = shell.as_ref() {
@@ -926,6 +1363,9 @@ pub fn controller_loop(
                     highlighted_only,
                     source_window,
                 } => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    let had_pill = std::mem::take(&mut fixing_pill_visible);
                     let (title, body) = format_token_limit_popup_message(
                         kind,
                         input_tokens,
@@ -967,13 +1407,23 @@ pub fn controller_loop(
                             source_window,
                             dismiss_mode,
                         );
-                    } else if shared_show_notifications.load(Ordering::Relaxed) {
-                        if let Some(sh) = shell.as_ref() {
-                            sh.notify("LLM Grammarly — Text Too Long", body, true);
+                    } else {
+                        if had_pill {
+                            diff_popup.dismiss();
+                        }
+                        if shared_show_notifications.load(Ordering::Relaxed) {
+                            if let Some(sh) = shell.as_ref() {
+                                sh.notify("LLM Grammarly — Text Too Long", body, true);
+                            }
                         }
                     }
                 }
                 HotkeyEvent::FixProtectedImages => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    if std::mem::take(&mut fixing_pill_visible) {
+                        diff_popup.dismiss();
+                    }
                     let updated = {
                         let mut s = state.lock().unwrap();
                         if s.phase.is_on() {
@@ -1008,9 +1458,14 @@ pub fn controller_loop(
                     }
                 }
                 HotkeyEvent::FixNotice(msg) => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    if std::mem::take(&mut fixing_pill_visible) {
+                        diff_popup.dismiss();
+                    }
                     let updated = {
                         let mut s = state.lock().unwrap();
-                        if s.phase.is_on() {
+                        if s.phase.is_armed() {
                             if let AppPhase::Fixing { backend_desc } = &s.phase {
                                 s.phase = AppPhase::On {
                                     backend_desc: backend_desc.clone(),
@@ -1023,23 +1478,30 @@ pub fn controller_loop(
                         }
                     };
                     if updated {
-                        sync_shell(true, false, Some(TaskbarProgress::None));
+                        let is_on = state.lock().unwrap().phase.is_on();
+                        sync_shell(is_on, false, Some(TaskbarProgress::None));
                     }
                 }
                 HotkeyEvent::FixError(err) => {
+                    last_activity = Instant::now();
+                    fixing_pill_pending = None;
+                    if std::mem::take(&mut fixing_pill_visible) {
+                        diff_popup.dismiss();
+                    }
                     let updated = {
                         let mut s = state.lock().unwrap();
-                        if s.phase.is_on() {
+                        if s.phase.is_armed() {
                             if let AppPhase::Fixing { backend_desc } = &s.phase {
                                 s.phase = AppPhase::On {
                                     backend_desc: backend_desc.clone(),
                                 };
                             }
-                            let backend_desc = match &s.phase {
-                                AppPhase::On { backend_desc } => backend_desc.clone(),
-                                _ => "Model".to_string(),
+                            let prefix = match &s.phase {
+                                AppPhase::On { backend_desc } => backend_desc.as_str(),
+                                AppPhase::Standby => "Standby",
+                                _ => "Model",
                             };
-                            s.notice = format!("{backend_desc} · Fix failed");
+                            s.notice = format!("{prefix} · Fix failed");
                             s.error = Some(err);
                             true
                         } else {
@@ -1047,7 +1509,8 @@ pub fn controller_loop(
                         }
                     };
                     if updated {
-                        sync_shell(true, false, Some(TaskbarProgress::None));
+                        let is_on = state.lock().unwrap().phase.is_on();
+                        sync_shell(is_on, false, Some(TaskbarProgress::None));
                     }
                 }
                 HotkeyEvent::TogglePowerRequested => {
@@ -1056,6 +1519,13 @@ pub fn controller_loop(
                 HotkeyEvent::ToggleHighlightRequested => {
                     let next = !shared_highlighted_only.load(Ordering::Relaxed);
                     shared_highlighted_only.store(next, Ordering::Relaxed);
+                    if let Some(sh) = shell.as_ref() {
+                        sh.sync_toggles(
+                            next,
+                            shared_fix_wrong_words.load(Ordering::Relaxed),
+                            shared_model_supports_wrong_words.load(Ordering::Relaxed),
+                        );
+                    }
                     let is_on = {
                         let mut s = state.lock().unwrap();
                         s.highlight_sync = Some(next);
@@ -1068,6 +1538,7 @@ pub fn controller_loop(
                             AppPhase::On { backend_desc } | AppPhase::Fixing { backend_desc } => {
                                 format!("{backend_desc} · {mode_msg}")
                             }
+                            AppPhase::Standby => format!("Standby · {mode_msg}"),
                             AppPhase::Off => format!("{mode_msg} · Memory free"),
                             _ => mode_msg.to_string(),
                         };
@@ -1094,6 +1565,9 @@ pub fn controller_loop(
                 ctx.request_repaint();
             }
             CtrlCmd::Quit => {
+                if let Some(r) = pending_wake_reply.take() {
+                    let _ = r.send(Err(anyhow::anyhow!("App is quitting")));
+                }
                 {
                     let mut s = state.lock().unwrap();
                     s.force_quit = true;
@@ -1106,6 +1580,7 @@ pub fn controller_loop(
                 }
                 diff_popup.dismiss();
                 hotkey.disable();
+                shared_standby.store(false, Ordering::SeqCst);
                 llm.unload();
                 if let Some(sh) = shell.as_ref() {
                     sh.set_progress(TaskbarProgress::None);
@@ -1116,6 +1591,9 @@ pub fn controller_loop(
                 break;
             }
             CtrlCmd::ShutdownController => {
+                if let Some(r) = pending_wake_reply.take() {
+                    let _ = r.send(Err(anyhow::anyhow!("App is shutting down")));
+                }
                 {
                     let mut s = state.lock().unwrap();
                     s.force_quit = true;
@@ -1128,6 +1606,7 @@ pub fn controller_loop(
                 }
                 diff_popup.dismiss();
                 hotkey.disable();
+                shared_standby.store(false, Ordering::SeqCst);
                 llm.unload();
                 break;
             }
@@ -1138,5 +1617,42 @@ pub fn controller_loop(
     hotkey.shutdown();
     if let Some(llm_mut) = Arc::get_mut(&mut llm) {
         llm_mut.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_disarm_hotkeys_for_download_covers_armed_and_standby_phases() {
+        assert!(!should_disarm_hotkeys_for_download(&AppPhase::Off));
+        assert!(should_disarm_hotkeys_for_download(&AppPhase::Standby));
+        assert!(should_disarm_hotkeys_for_download(&AppPhase::On {
+            backend_desc: "CPU".to_string()
+        }));
+    }
+
+    #[test]
+    fn fix_history_caps_at_max_and_clears_cleanly() {
+        let mut s = SharedState::default();
+        for i in 0..20 {
+            s.push_fix_history(LastFixDiff {
+                original: format!("orig {i}"),
+                fixed: format!("fixed {i}"),
+                change_count: 1,
+                elapsed_ms: 10,
+                paragraphs: Vec::new(),
+                total_paragraphs: 1,
+                is_rewrite: false,
+            });
+        }
+        assert_eq!(s.fix_history.len(), MAX_FIX_HISTORY);
+        assert_eq!(s.fix_history.front().unwrap().original, "orig 19");
+        assert_eq!(s.fix_history_version, 20);
+
+        s.clear_fix_history();
+        assert!(s.fix_history.is_empty());
+        assert_eq!(s.fix_history_version, 21);
     }
 }

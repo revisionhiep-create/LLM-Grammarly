@@ -279,6 +279,16 @@ impl DiffPopupDismiss {
     }
 }
 
+pub const IDLE_UNLOAD_OPTIONS: &[u32] = &[0, 5, 15, 30, 60];
+
+pub fn format_idle_unload_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Never".to_string(),
+        1 => "1 min".to_string(),
+        m => format!("{m} min"),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -290,7 +300,12 @@ pub struct AppConfig {
     pub fix_wrong_words: bool,
     pub toggle_power_hotkey: Option<HotkeyBinding>,
     pub toggle_highlight_hotkey: Option<HotkeyBinding>,
+    pub rewrite_hotkey: Option<HotkeyBinding>,
     pub minimize_to_tray_on_close: bool,
+    pub start_minimized: bool,
+    pub launch_at_login: bool,
+    pub auto_load_on_launch: bool,
+    pub idle_unload_minutes: u32,
     pub show_notifications: bool,
     #[serde(default = "default_true")]
     pub show_diff_popup: bool,
@@ -314,7 +329,12 @@ impl Default for AppConfig {
             fix_wrong_words: false,
             toggle_power_hotkey: None,
             toggle_highlight_hotkey: None,
+            rewrite_hotkey: None,
             minimize_to_tray_on_close: false,
+            start_minimized: false,
+            launch_at_login: false,
+            auto_load_on_launch: false,
+            idle_unload_minutes: 0,
             show_notifications: true,
             show_diff_popup: true,
             diff_popup_dismiss: DiffPopupDismiss::Auto,
@@ -413,6 +433,18 @@ pub fn load_config() -> AppConfig {
         if !hk.is_valid() || hk == cfg.hotkey || Some(hk) == cfg.toggle_power_hotkey {
             cfg.toggle_highlight_hotkey = None;
         }
+    }
+    if let Some(hk) = cfg.rewrite_hotkey {
+        if !hk.is_valid()
+            || hk == cfg.hotkey
+            || Some(hk) == cfg.toggle_power_hotkey
+            || Some(hk) == cfg.toggle_highlight_hotkey
+        {
+            cfg.rewrite_hotkey = None;
+        }
+    }
+    if cfg.idle_unload_minutes > 240 {
+        cfg.idle_unload_minutes = 240;
     }
     cfg.backup_keep_count = cfg.backup_keep_count.clamp(1, 500);
     cfg.ignore_words = normalize_ignore_words(cfg.ignore_words);
@@ -523,6 +555,71 @@ pub fn local_model_path(storage_dir: &Path, normalized_url: &str) -> PathBuf {
 /// Returns the human-friendly model filename.
 pub fn display_model_name(normalized_url: &str) -> String {
     raw_url_filename(normalized_url)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedModelFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub is_partial: bool,
+}
+
+/// Scans `dir` non-recursively for `.gguf` and `.gguf.part` model files, sorted by size desc then name asc.
+pub fn list_cached_models(dir: &Path) -> Vec<CachedModelFile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let file_name = name_os.to_string_lossy().into_owned();
+        let lower = file_name.to_ascii_lowercase();
+        let is_partial = if lower.ends_with(".gguf.part") {
+            true
+        } else if lower.ends_with(".gguf") {
+            false
+        } else {
+            continue;
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(CachedModelFile {
+            path,
+            file_name,
+            size_bytes,
+            is_partial,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()))
+    });
+    out
+}
+
+/// Deletes a cached `.gguf` or `.gguf.part` file, also removing any `.meta` sidecar for partial downloads.
+pub fn delete_cached_model_file(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)?;
+    let is_partial = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gguf.part"));
+    if is_partial {
+        let mut meta = path.as_os_str().to_os_string();
+        meta.push(".meta");
+        let _ = fs::remove_file(PathBuf::from(meta));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1021,5 +1118,89 @@ mod tests {
             Some(1000)
         );
         assert_eq!(DiffPopupDismiss::Never.resolve_duration_ms(4600), None);
+    }
+
+    #[test]
+    fn list_cached_models_scans_gguf_and_part_files_non_recursively() {
+        let dir = std::env::temp_dir().join(format!("kbllm_list_models_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nested")).unwrap();
+
+        fs::write(dir.join("small.gguf"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("large.gguf"), vec![0u8; 500]).unwrap();
+        fs::write(dir.join("partial.gguf.part"), vec![0u8; 250]).unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+        fs::write(dir.join("nested").join("inside.gguf"), vec![0u8; 999]).unwrap();
+
+        let listed = list_cached_models(&dir);
+        let summary: Vec<(&str, u64, bool)> = listed
+            .iter()
+            .map(|m| (m.file_name.as_str(), m.size_bytes, m.is_partial))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("large.gguf", 500, false),
+                ("partial.gguf.part", 250, true),
+                ("small.gguf", 100, false),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_automation_and_rewrite_config_defaults_and_roundtrips() {
+        let def = AppConfig::default();
+        assert!(def.rewrite_hotkey.is_none());
+        assert!(!def.start_minimized);
+        assert!(!def.launch_at_login);
+        assert!(!def.auto_load_on_launch);
+        assert_eq!(def.idle_unload_minutes, 0);
+
+        let cfg = AppConfig {
+            rewrite_hotkey: Some(HotkeyBinding {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                vk: 0x52,
+            }),
+            start_minimized: true,
+            launch_at_login: true,
+            auto_load_on_launch: true,
+            idle_unload_minutes: 15,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.rewrite_hotkey, cfg.rewrite_hotkey);
+        assert!(decoded.start_minimized);
+        assert!(decoded.launch_at_login);
+        assert!(decoded.auto_load_on_launch);
+        assert_eq!(decoded.idle_unload_minutes, 15);
+        assert_eq!(format_idle_unload_label(0), "Never");
+        assert_eq!(format_idle_unload_label(15), "15 min");
+    }
+
+    #[test]
+    fn delete_cached_model_file_cleans_up_partial_meta_sidecar() {
+        let dir = std::env::temp_dir().join(format!("kbllm_del_model_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let part = dir.join("model.gguf.part");
+        let meta = dir.join("model.gguf.part.meta");
+        let keep = dir.join("unrelated.txt");
+        fs::write(&part, b"partial").unwrap();
+        fs::write(&meta, b"etag").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+
+        delete_cached_model_file(&part).unwrap();
+        assert!(!part.exists());
+        assert!(!meta.exists());
+        assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

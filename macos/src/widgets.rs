@@ -620,6 +620,12 @@ pub fn status_pill(
         theme.bg_card
     };
     let border = if clickable && response.hovered() {
+        if ready_glow {
+            theme.text_muted
+        } else {
+            theme.accent_border
+        }
+    } else if clickable {
         theme.border_med
     } else {
         theme.border_subtle

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL,
@@ -14,6 +16,10 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::UI::Controls::{
     ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, HIMAGELIST, ILC_COLOR32, ILC_MASK,
 };
@@ -21,20 +27,20 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
     ITaskbarList3, RemoveWindowSubclass, SHCreateItemFromParsingName, SetWindowSubclass,
-    Shell_NotifyIconW, TaskbarList, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS,
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH, TBPF_INDETERMINATE,
-    TBPF_NOPROGRESS, TBPF_NORMAL, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THB_BITMAP,
-    THB_FLAGS, THB_TOOLTIP, THUMBBUTTON,
+    ShellExecuteW, Shell_NotifyIconW, TaskbarList, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+    FOS_PICKFOLDERS, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON,
+    NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED,
+    THB_BITMAP, THB_FLAGS, THB_TOOLTIP, THUMBBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, DestroyIcon, DestroyMenu,
     GetCursorPos, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, HICON,
-    HMENU, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSGFLT_ALLOW, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_USER,
+    HMENU, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSGFLT_ALLOW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_USER,
 };
 
 use crate::icon;
@@ -56,11 +62,19 @@ const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 const MENU_ID_SHOW: usize = 1;
 const MENU_ID_TOGGLE: usize = 2;
-const MENU_ID_QUIT: usize = 3;
+const MENU_ID_TURN_OFF: usize = 3;
+const MENU_ID_HIGHLIGHT: usize = 4;
+const MENU_ID_WRONG_WORDS: usize = 5;
+const MENU_ID_SETTINGS: usize = 6;
+const MENU_ID_QUIT: usize = 7;
 
 #[derive(Debug, Clone, Copy)]
 pub enum ShellCommand {
     ToggleOnOff,
+    TurnOff,
+    ToggleHighlightMode,
+    ToggleWrongWords,
+    OpenSettings,
     ShowWindow,
     Quit,
 }
@@ -100,6 +114,7 @@ fn wide_null(text: &str) -> Vec<u16> {
 fn format_tray_tip(
     is_on: bool,
     is_busy: bool,
+    is_standby: bool,
     hotkey_label: &str,
     progress: TaskbarProgress,
 ) -> String {
@@ -110,6 +125,7 @@ fn format_tray_tip(
         }
         TaskbarProgress::Indeterminate if is_busy => "LLM Grammarly — Loading...".to_string(),
         _ if is_busy => "LLM Grammarly — Working...".to_string(),
+        _ if is_standby => format!("LLM Grammarly — Standby ({hotkey_label} to wake)"),
         _ if is_on => format!("LLM Grammarly — On ({hotkey_label})"),
         _ => "LLM Grammarly — Off".to_string(),
     }
@@ -130,6 +146,10 @@ struct ThumbState {
     balloon_hicon_on: HICON,
     is_on: bool,
     is_busy: bool,
+    is_standby: Arc<std::sync::atomic::AtomicBool>,
+    highlighted_only: Arc<std::sync::atomic::AtomicBool>,
+    fix_wrong_words: Arc<std::sync::atomic::AtomicBool>,
+    wrong_words_supported: Arc<std::sync::atomic::AtomicBool>,
     hotkey_label: Arc<Mutex<String>>,
     progress: Arc<Mutex<TaskbarProgress>>,
     pending_notification: Arc<Mutex<VecDeque<TrayNotification>>>,
@@ -227,7 +247,8 @@ unsafe fn ensure_tray_icon(hwnd: HWND, state_rc: &RefCell<ThumbState>, force_rea
 
         let label = lock_unpoisoned(&state.hotkey_label).clone();
         let progress = *lock_unpoisoned(&state.progress);
-        let tip = format_tray_tip(state.is_on, state.is_busy, &label, progress);
+        let is_standby = state.is_standby.load(std::sync::atomic::Ordering::Relaxed);
+        let tip = format_tray_tip(state.is_on, state.is_busy, is_standby, &label, progress);
 
         let hicon = if state.is_on {
             state.tray_hicon_on
@@ -343,10 +364,15 @@ impl Drop for PopupMenuGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn show_tray_context_menu(
     hwnd: HWND,
     is_on: bool,
     is_busy: bool,
+    is_standby: bool,
+    highlighted_only: bool,
+    fix_wrong_words: bool,
+    wrong_words_supported: bool,
     on_cmd: &Arc<dyn Fn(ShellCommand) + Send + Sync>,
 ) {
     let Ok(hmenu) = CreatePopupMenu() else {
@@ -362,22 +388,73 @@ unsafe fn show_tray_context_menu(
         PCWSTR(show_w.as_ptr()),
     );
 
-    let (toggle_label, toggle_flags) = if is_busy {
-        ("Working...", MF_STRING | MF_GRAYED)
-    } else if is_on {
-        ("Turn Off", MF_STRING | MF_ENABLED)
+    if is_standby && !is_busy {
+        let wake_w = wide_null("Load Model (Wake)");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | MF_ENABLED,
+            MENU_ID_TOGGLE,
+            PCWSTR(wake_w.as_ptr()),
+        );
+        let off_w = wide_null("Turn Off");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | MF_ENABLED,
+            MENU_ID_TURN_OFF,
+            PCWSTR(off_w.as_ptr()),
+        );
     } else {
-        ("Turn On", MF_STRING | MF_ENABLED)
-    };
-    let toggle_w = wide_null(toggle_label);
-    let _ = AppendMenuW(
-        hmenu,
-        toggle_flags,
-        MENU_ID_TOGGLE,
-        PCWSTR(toggle_w.as_ptr()),
-    );
+        let (toggle_label, toggle_flags) = if is_busy {
+            ("Working...", MF_STRING | MF_GRAYED)
+        } else if is_on {
+            ("Turn Off", MF_STRING | MF_ENABLED)
+        } else {
+            ("Turn On", MF_STRING | MF_ENABLED)
+        };
+        let toggle_w = wide_null(toggle_label);
+        let _ = AppendMenuW(
+            hmenu,
+            toggle_flags,
+            MENU_ID_TOGGLE,
+            PCWSTR(toggle_w.as_ptr()),
+        );
+    }
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let hl_w = wide_null("Fix highlighted text only");
+    let hl_flags = MF_STRING
+        | MF_ENABLED
+        | if highlighted_only {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+    let _ = AppendMenuW(hmenu, hl_flags, MENU_ID_HIGHLIGHT, PCWSTR(hl_w.as_ptr()));
+
+    let ww_w = wide_null("Fix wrong words (context)");
+    let mut ww_flags = MF_STRING
+        | if wrong_words_supported {
+            MF_ENABLED
+        } else {
+            MF_GRAYED
+        };
+    if fix_wrong_words && wrong_words_supported {
+        ww_flags |= MF_CHECKED;
+    } else {
+        ww_flags |= MF_UNCHECKED;
+    }
+    let _ = AppendMenuW(hmenu, ww_flags, MENU_ID_WRONG_WORDS, PCWSTR(ww_w.as_ptr()));
+
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let settings_w = wide_null("Settings...");
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING | MF_ENABLED,
+        MENU_ID_SETTINGS,
+        PCWSTR(settings_w.as_ptr()),
+    );
 
     let quit_w = wide_null("Quit");
     let _ = AppendMenuW(
@@ -406,6 +483,10 @@ unsafe fn show_tray_context_menu(
     match selected.0 as usize {
         MENU_ID_SHOW => on_cmd(ShellCommand::ShowWindow),
         MENU_ID_TOGGLE => on_cmd(ShellCommand::ToggleOnOff),
+        MENU_ID_TURN_OFF => on_cmd(ShellCommand::TurnOff),
+        MENU_ID_HIGHLIGHT => on_cmd(ShellCommand::ToggleHighlightMode),
+        MENU_ID_WRONG_WORDS => on_cmd(ShellCommand::ToggleWrongWords),
+        MENU_ID_SETTINGS => on_cmd(ShellCommand::OpenSettings),
         MENU_ID_QUIT => on_cmd(ShellCommand::Quit),
         _ => {}
     }
@@ -558,11 +639,42 @@ unsafe fn subclass_proc_inner(
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                let (is_on, is_busy, on_cmd) = {
+                let (
+                    is_on,
+                    is_busy,
+                    is_standby,
+                    highlighted_only,
+                    fix_wrong_words,
+                    wrong_words_supported,
+                    on_cmd,
+                ) = {
                     let state = state_rc.borrow();
-                    (state.is_on, state.is_busy, Arc::clone(&state.on_cmd))
+                    (
+                        state.is_on,
+                        state.is_busy,
+                        state.is_standby.load(std::sync::atomic::Ordering::Relaxed),
+                        state
+                            .highlighted_only
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        state
+                            .fix_wrong_words
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        state
+                            .wrong_words_supported
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        Arc::clone(&state.on_cmd),
+                    )
                 };
-                show_tray_context_menu(hwnd, is_on, is_busy, &on_cmd);
+                show_tray_context_menu(
+                    hwnd,
+                    is_on,
+                    is_busy,
+                    is_standby,
+                    highlighted_only,
+                    fix_wrong_words,
+                    wrong_words_supported,
+                    &on_cmd,
+                );
                 return LRESULT(0);
             }
             _ => return LRESULT(0),
@@ -636,6 +748,10 @@ pub struct ShellBridge {
     hotkey_label: Arc<Mutex<String>>,
     progress: Arc<Mutex<TaskbarProgress>>,
     pending_notification: Arc<Mutex<VecDeque<TrayNotification>>>,
+    is_standby: Arc<std::sync::atomic::AtomicBool>,
+    highlighted_only: Arc<std::sync::atomic::AtomicBool>,
+    fix_wrong_words: Arc<std::sync::atomic::AtomicBool>,
+    wrong_words_supported: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ShellBridge {
@@ -647,6 +763,10 @@ impl ShellBridge {
         let hotkey_label = Arc::new(Mutex::new(initial_hotkey_label));
         let progress = Arc::new(Mutex::new(TaskbarProgress::None));
         let pending_notification = Arc::new(Mutex::new(VecDeque::new()));
+        let is_standby = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let highlighted_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fix_wrong_words = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrong_words_supported = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let hwnd = HWND(hwnd_raw as *mut _);
 
         unsafe {
@@ -674,6 +794,10 @@ impl ShellBridge {
                 balloon_hicon_on: HICON::default(),
                 is_on: false,
                 is_busy: false,
+                is_standby: Arc::clone(&is_standby),
+                highlighted_only: Arc::clone(&highlighted_only),
+                fix_wrong_words: Arc::clone(&fix_wrong_words),
+                wrong_words_supported: Arc::clone(&wrong_words_supported),
                 hotkey_label: Arc::clone(&hotkey_label),
                 progress: Arc::clone(&progress),
                 pending_notification: Arc::clone(&pending_notification),
@@ -693,7 +817,30 @@ impl ShellBridge {
             hotkey_label,
             progress,
             pending_notification,
+            is_standby,
+            highlighted_only,
+            fix_wrong_words,
+            wrong_words_supported,
         })
+    }
+
+    pub fn set_standby(&self, standby: bool) {
+        self.is_standby
+            .store(standby, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn sync_toggles(
+        &self,
+        highlighted_only: bool,
+        fix_wrong_words: bool,
+        wrong_words_supported: bool,
+    ) {
+        self.highlighted_only
+            .store(highlighted_only, std::sync::atomic::Ordering::Relaxed);
+        self.fix_wrong_words
+            .store(fix_wrong_words, std::sync::atomic::Ordering::Relaxed);
+        self.wrong_words_supported
+            .store(wrong_words_supported, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_hotkey_label(&self, label: String) {
@@ -1056,6 +1203,88 @@ pub fn set_window_dark_titlebar(hwnd_raw: isize, dark: bool) {
     }
 }
 
+/// Registers or removes the current executable from HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE_NAME: &str = "LLM Grammarly";
+
+    let subkey_w = wide_null(RUN_SUBKEY);
+    let value_w = wide_null(VALUE_NAME);
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() {
+            bail!("Failed to open Windows startup registry key ({status:?})");
+        }
+        struct KeyGuard(HKEY);
+        impl Drop for KeyGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+        let _guard = KeyGuard(hkey);
+
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| anyhow::anyhow!("Cannot locate executable path: {e}"))?;
+            let quoted = format!("\"{}\"", exe.display());
+            let data_w = wide_null(&quoted);
+            let byte_slice = std::slice::from_raw_parts(
+                data_w.as_ptr() as *const u8,
+                data_w.len() * std::mem::size_of::<u16>(),
+            );
+            let set_res = RegSetValueExW(
+                hkey,
+                PCWSTR(value_w.as_ptr()),
+                0,
+                REG_SZ,
+                Some(byte_slice),
+            );
+            if set_res.is_err() {
+                bail!("Failed to write startup registry value ({set_res:?})");
+            }
+        } else {
+            let del_res = RegDeleteValueW(hkey, PCWSTR(value_w.as_ptr()));
+            if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+                bail!("Failed to remove startup registry value ({del_res:?})");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens a folder in Windows Explorer.
+pub fn open_folder_in_explorer(path: &Path) -> Result<()> {
+    let verb_w = wide_null("open");
+    let path_w = wide_null(&path.to_string_lossy());
+    let ret = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as isize) <= 32 {
+        bail!("Could not open folder {}", path.display());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,21 +1307,26 @@ mod tests {
     #[test]
     fn format_tray_tip_reflects_state() {
         assert_eq!(
-            format_tray_tip(false, false, "Ctrl + Q", TaskbarProgress::None),
+            format_tray_tip(false, false, false, "Ctrl + Q", TaskbarProgress::None),
             "LLM Grammarly — Off"
         );
         assert_eq!(
-            format_tray_tip(true, false, "F8", TaskbarProgress::None),
+            format_tray_tip(true, false, false, "F8", TaskbarProgress::None),
             "LLM Grammarly — On (F8)"
         );
         assert_eq!(
-            format_tray_tip(false, true, "F8", TaskbarProgress::Indeterminate),
+            format_tray_tip(false, false, true, "F8", TaskbarProgress::None),
+            "LLM Grammarly — Standby (F8 to wake)"
+        );
+        assert_eq!(
+            format_tray_tip(false, true, false, "F8", TaskbarProgress::Indeterminate),
             "LLM Grammarly — Loading..."
         );
         assert_eq!(
             format_tray_tip(
                 false,
                 true,
+                false,
                 "F8",
                 TaskbarProgress::Determinate {
                     current: 50,

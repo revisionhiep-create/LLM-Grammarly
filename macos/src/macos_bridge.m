@@ -16,7 +16,7 @@ typedef void (*MacShellCallback)(uint32_t cmd_id, void *user_data);
 typedef void (*MacDiffExpandCallback)(void);
 
 static const OSType kHotkeySignature = 0x4C47524D; // 'LGRM'
-static const uint32_t kDiffEscHotkeyId = 4;
+static const uint32_t kDiffEscHotkeyId = 9001;
 
 static atomic_bool g_shutting_down = false;
 
@@ -24,7 +24,7 @@ static _Atomic(MacHotkeyCallback) g_hotkey_cb = NULL;
 static _Atomic(void *) g_hotkey_user_data = NULL;
 static _Atomic(MacDiffExpandCallback) g_diff_expand_cb = NULL;
 static EventHandlerRef g_hotkey_handler_ref = NULL;
-static EventHotKeyRef g_hotkey_refs[4] = {NULL, NULL, NULL, NULL};
+static EventHotKeyRef g_hotkey_refs[5] = {NULL, NULL, NULL, NULL, NULL};
 static EventHotKeyRef g_diff_esc_hotkey_ref = NULL;
 
 void macos_diff_popup_dismiss(void);
@@ -35,6 +35,10 @@ static void step_diff_popup_page_on_main(int delta);
 @interface LlmGrammarlyTrayTarget : NSObject
 - (void)onShow:(id)sender;
 - (void)onToggle:(id)sender;
+- (void)onTurnOff:(id)sender;
+- (void)onToggleHighlight:(id)sender;
+- (void)onToggleWrongWords:(id)sender;
+- (void)onOpenSettings:(id)sender;
 - (void)onQuit:(id)sender;
 @end
 
@@ -44,6 +48,9 @@ static LlmGrammarlyTrayTarget *g_tray_target = nil;
 static NSStatusItem *g_status_item = nil;
 static NSMenuItem *g_status_menu_item = nil;
 static NSMenuItem *g_toggle_menu_item = nil;
+static NSMenuItem *g_turn_off_menu_item = nil;
+static NSMenuItem *g_highlight_menu_item = nil;
+static NSMenuItem *g_wrong_words_menu_item = nil;
 static NSImage *g_icon_off = nil;
 static NSImage *g_icon_on = nil;
 static __weak NSWindow *g_window = nil;
@@ -70,6 +77,26 @@ static __weak NSWindow *g_window = nil;
 - (void)onQuit:(id)sender {
     (void)sender;
     [self dispatchCommand:2];
+}
+
+- (void)onTurnOff:(id)sender {
+    (void)sender;
+    [self dispatchCommand:3];
+}
+
+- (void)onToggleHighlight:(id)sender {
+    (void)sender;
+    [self dispatchCommand:4];
+}
+
+- (void)onToggleWrongWords:(id)sender {
+    (void)sender;
+    [self dispatchCommand:5];
+}
+
+- (void)onOpenSettings:(id)sender {
+    (void)sender;
+    [self dispatchCommand:6];
 }
 @end
 
@@ -308,7 +335,7 @@ bool macos_hotkey_init(MacHotkeyCallback cb, void *user_data) {
 }
 
 int32_t macos_hotkey_register(uint32_t id, uint32_t keycode, uint32_t carbon_mods) {
-    if (id < 1 || id > 3) {
+    if (id < 1 || id > 4) {
         return -50; // paramErr
     }
     __block OSStatus status = -1;
@@ -335,7 +362,7 @@ int32_t macos_hotkey_register(uint32_t id, uint32_t keycode, uint32_t carbon_mod
 }
 
 void macos_hotkey_unregister(uint32_t id) {
-    if (id < 1 || id > 3) {
+    if (id < 1 || id > 4) {
         return;
     }
     run_on_main_async(^{
@@ -351,7 +378,7 @@ void macos_hotkey_shutdown(void) {
     atomic_store(&g_hotkey_user_data, NULL);
     run_on_main_async(^{
         dismiss_diff_popup_on_main();
-        for (int i = 1; i <= 3; i++) {
+        for (int i = 1; i <= 4; i++) {
             if (g_hotkey_refs[i] != NULL) {
                 UnregisterEventHotKey(g_hotkey_refs[i]);
                 g_hotkey_refs[i] = NULL;
@@ -719,7 +746,40 @@ bool macos_shell_install(
         [g_toggle_menu_item setEnabled:YES];
         [menu addItem:g_toggle_menu_item];
 
+        g_turn_off_menu_item = [[NSMenuItem alloc] initWithTitle:@"Turn Off"
+                                                          action:@selector(onTurnOff:)
+                                                   keyEquivalent:@""];
+        [g_turn_off_menu_item setTarget:g_tray_target];
+        [g_turn_off_menu_item setEnabled:YES];
+        [g_turn_off_menu_item setHidden:YES];
+        [menu addItem:g_turn_off_menu_item];
+
         [menu addItem:[NSMenuItem separatorItem]];
+
+        g_highlight_menu_item = [[NSMenuItem alloc] initWithTitle:@"Fix highlighted text only"
+                                                           action:@selector(onToggleHighlight:)
+                                                    keyEquivalent:@""];
+        [g_highlight_menu_item setTarget:g_tray_target];
+        [g_highlight_menu_item setEnabled:YES];
+        [g_highlight_menu_item setState:NSControlStateValueOff];
+        [menu addItem:g_highlight_menu_item];
+
+        g_wrong_words_menu_item = [[NSMenuItem alloc] initWithTitle:@"Fix wrong words (context)"
+                                                             action:@selector(onToggleWrongWords:)
+                                                      keyEquivalent:@""];
+        [g_wrong_words_menu_item setTarget:g_tray_target];
+        [g_wrong_words_menu_item setEnabled:YES];
+        [g_wrong_words_menu_item setState:NSControlStateValueOff];
+        [menu addItem:g_wrong_words_menu_item];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *settings_item = [[NSMenuItem alloc] initWithTitle:@"Settings..."
+                                                               action:@selector(onOpenSettings:)
+                                                        keyEquivalent:@""];
+        [settings_item setTarget:g_tray_target];
+        [settings_item setEnabled:YES];
+        [menu addItem:settings_item];
 
         NSMenuItem *quit_item = [[NSMenuItem alloc] initWithTitle:@"Quit LLM Grammarly"
                                                            action:@selector(onQuit:)
@@ -736,6 +796,7 @@ bool macos_shell_install(
 void macos_shell_sync_state(
     bool is_on,
     bool is_busy,
+    bool is_standby,
     const char *tip_utf8,
     const char *toggle_label_utf8
 ) {
@@ -764,8 +825,28 @@ void macos_shell_sync_state(
                 [g_toggle_menu_item setTitle:toggle_lbl];
                 [g_toggle_menu_item setEnabled:!is_busy];
             }
+            if (g_turn_off_menu_item != nil) {
+                [g_turn_off_menu_item setHidden:!(is_standby && !is_busy)];
+                [g_turn_off_menu_item setEnabled:(is_standby && !is_busy)];
+            }
         });
     }
+}
+
+void macos_shell_sync_toggles(
+    bool highlighted_only,
+    bool fix_wrong_words,
+    bool wrong_words_supported
+) {
+    run_on_main_async(^{
+        if (g_highlight_menu_item != nil) {
+            [g_highlight_menu_item setState:(highlighted_only ? NSControlStateValueOn : NSControlStateValueOff)];
+        }
+        if (g_wrong_words_menu_item != nil) {
+            [g_wrong_words_menu_item setEnabled:wrong_words_supported];
+            [g_wrong_words_menu_item setState:((fix_wrong_words && wrong_words_supported) ? NSControlStateValueOn : NSControlStateValueOff)];
+        }
+    });
 }
 
 void macos_shell_set_dock_badge(const char *badge_utf8_or_null) {
@@ -825,6 +906,9 @@ void macos_shell_shutdown(void) {
         }
         g_status_menu_item = nil;
         g_toggle_menu_item = nil;
+        g_turn_off_menu_item = nil;
+        g_highlight_menu_item = nil;
+        g_wrong_words_menu_item = nil;
         g_tray_target = nil;
         g_icon_off = nil;
         g_icon_on = nil;

@@ -263,6 +263,69 @@ impl LoadedDocument {
         }
     }
 
+    pub fn reject_all_in_batch(&mut self, batch_idx: usize) {
+        let Some(batch) = self.batches.get(batch_idx) else {
+            return;
+        };
+        for &idx in &batch.item_indices {
+            if self.items[idx].has_change() {
+                self.items[idx].decision = ReviewDecision::Rejected;
+            }
+        }
+    }
+
+    pub fn has_unsaved_accepted_changes(&self) -> bool {
+        self.items
+            .iter()
+            .any(|it| it.decision == ReviewDecision::Accepted && it.has_change())
+    }
+
+    pub fn next_flagged_batch(&self, after_batch: usize) -> Option<usize> {
+        let total = self.batches.len();
+        if total == 0 {
+            return None;
+        }
+        let batch_has_flagged = |b_idx: usize| -> bool {
+            self.batches[b_idx].item_indices.iter().any(|&item_idx| {
+                let it = &self.items[item_idx];
+                it.has_change()
+                    && it.decision == ReviewDecision::Pending
+                    && it.length_delta_pct.is_some()
+            })
+        };
+        for offset in 1..=total {
+            let b_idx = (after_batch + offset) % total;
+            if batch_has_flagged(b_idx) {
+                return Some(b_idx);
+            }
+        }
+        None
+    }
+
+    pub fn apply_manual_edit(&mut self, item_index: usize, new_text: String) {
+        let Some(item) = self.items.get_mut(item_index) else {
+            return;
+        };
+        let changed = new_text != item.original;
+        item.diff_ops = if changed {
+            compute_word_diff(&item.original, &new_text)
+        } else {
+            Vec::new()
+        };
+        item.length_delta_pct = if changed {
+            length_deviation_pct(&item.original, &new_text)
+        } else {
+            None
+        };
+        item.error = None;
+        item.decision = if changed {
+            ReviewDecision::Accepted
+        } else {
+            ReviewDecision::Pending
+        };
+        item.suggested = Some(new_text);
+    }
+
     pub fn build_work_items(
         &self,
         scope: ReviewScope,
@@ -607,6 +670,37 @@ fn push_diff_op(ops: &mut Vec<DiffOp>, next: DiffOp) {
         (Some(DiffOp::Insert(prev)), DiffOp::Insert(s)) => prev.push_str(&s),
         (_, op) => ops.push(op),
     }
+}
+
+/// Collects clean, deduplicated words from deleted diff spans for 1-click Ignore Words chips.
+pub fn extract_ignorable_original_words(ops: &[DiffOp]) -> Vec<String> {
+    const TRIM_CHARS: &[char] = &[
+        '.', ',', '!', '?', ';', ':', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>', '“',
+        '”', '‘', '’',
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for op in ops {
+        let DiffOp::Delete(span) = op else {
+            continue;
+        };
+        for raw in span.split_whitespace() {
+            let cleaned = raw.trim_matches(TRIM_CHARS);
+            let alnum_count = cleaned.chars().filter(|c| c.is_alphanumeric()).count();
+            if alnum_count < 2 {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(cleaned))
+            {
+                out.push(cleaned.to_string());
+                if out.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn compute_word_diff(old: &str, new: &str) -> Vec<DiffOp> {
@@ -1727,5 +1821,82 @@ mod tests {
         fs::set_permissions(&docx_path, orig_perms).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_ignorable_original_words_filters_dedups_and_caps() {
+        let ops = vec![
+            DiffOp::Equal("Talk to ".to_string()),
+            DiffOp::Delete("\"ShadowFox,\"".to_string()),
+            DiffOp::Insert("Shadow Fox".to_string()),
+            DiffOp::Equal(" and ".to_string()),
+            DiffOp::Delete("a shadowfox corpa!".to_string()),
+            DiffOp::Insert("a ShadowFox Corp".to_string()),
+            DiffOp::Delete("w1 w2 w3 w4 w5 w6 w7 w8".to_string()),
+        ];
+        let words = extract_ignorable_original_words(&ops);
+        assert_eq!(
+            words,
+            vec!["ShadowFox", "corpa", "w1", "w2", "w3", "w4", "w5", "w6"]
+        );
+    }
+
+    #[test]
+    fn review_doc_triage_manual_edit_and_unsaved_helpers_work() {
+        let (_pieces, items) = parse_txt_pieces(
+            &format!(
+                "{}\n\n{}\n\n{}",
+                (0..200).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" "),
+                "Second short para.",
+                &format!(
+                    "{} third para.",
+                    (0..200).map(|i| format!("term{i}")).collect::<Vec<_>>().join(" ")
+                )
+            ),
+        );
+        let batches = build_batches(&items);
+        assert!(batches.len() >= 2);
+        let mut doc = LoadedDocument {
+            path: PathBuf::from("triage.txt"),
+            format: DocFormat::Txt,
+            pieces: Vec::new(),
+            docx: None,
+            items,
+            batches,
+            had_crlf: false,
+        };
+
+        assert!(!doc.has_unsaved_accepted_changes());
+        doc.apply_review_result(0, Ok(format!("{}!", doc.items[0].original)), PromptMode::GrammarOnly, false);
+        assert_eq!(doc.items[0].decision, ReviewDecision::Pending);
+
+        doc.accept_all_in_batch(0);
+        assert!(doc.has_unsaved_accepted_changes());
+        doc.reject_all_in_batch(0);
+        assert!(!doc.has_unsaved_accepted_changes());
+
+        // Flag last item (in later batch) with >25% length expansion.
+        let last_idx = doc.items.len() - 1;
+        let expanded = format!(
+            "{} {}",
+            doc.items[last_idx].original, doc.items[last_idx].original
+        );
+        doc.apply_review_result(
+            last_idx,
+            Ok(expanded),
+            PromptMode::GrammarOnly,
+            true,
+        );
+        let flagged_batch = doc.next_flagged_batch(0);
+        assert_eq!(flagged_batch, Some(doc.batches.len() - 1));
+
+        // Manual edit accepts when changed and reverts to Pending when equal to original.
+        doc.apply_manual_edit(1, "Second short paragraph.".to_string());
+        assert_eq!(doc.items[1].decision, ReviewDecision::Accepted);
+        assert!(doc.has_unsaved_accepted_changes());
+
+        let orig1 = doc.items[1].original.clone();
+        doc.apply_manual_edit(1, orig1);
+        assert_eq!(doc.items[1].decision, ReviewDecision::Pending);
     }
 }

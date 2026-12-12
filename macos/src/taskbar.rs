@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::icon_render;
@@ -20,8 +20,14 @@ extern "C" {
     fn macos_shell_sync_state(
         is_on: bool,
         is_busy: bool,
+        is_standby: bool,
         tip_utf8: *const c_char,
         toggle_label_utf8: *const c_char,
+    );
+    fn macos_shell_sync_toggles(
+        highlighted_only: bool,
+        fix_wrong_words: bool,
+        wrong_words_supported: bool,
     );
     fn macos_shell_set_dock_badge(badge_utf8_or_null: *const c_char);
     fn macos_shell_show_window();
@@ -50,6 +56,10 @@ extern "C" {
 #[derive(Debug, Clone, Copy)]
 pub enum ShellCommand {
     ToggleOnOff,
+    TurnOff,
+    ToggleHighlightMode,
+    ToggleWrongWords,
+    OpenSettings,
     ShowWindow,
     Quit,
 }
@@ -68,6 +78,7 @@ fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn format_tray_tip(
     is_on: bool,
     is_busy: bool,
+    is_standby: bool,
     hotkey_label: &str,
     progress: TaskbarProgress,
 ) -> String {
@@ -78,6 +89,7 @@ fn format_tray_tip(
         }
         TaskbarProgress::Indeterminate if is_busy => "LLM Grammarly — Loading...".to_string(),
         _ if is_busy => "LLM Grammarly — Working...".to_string(),
+        _ if is_standby => format!("LLM Grammarly — Standby ({hotkey_label} to wake)"),
         _ if is_on => format!("LLM Grammarly — On ({hotkey_label})"),
         _ => "LLM Grammarly — Off".to_string(),
     }
@@ -92,6 +104,10 @@ extern "C" fn on_shell_cmd(cmd_id: u32, user_data: *mut c_void) {
         0 => ShellCommand::ToggleOnOff,
         1 => ShellCommand::ShowWindow,
         2 => ShellCommand::Quit,
+        3 => ShellCommand::TurnOff,
+        4 => ShellCommand::ToggleHighlightMode,
+        5 => ShellCommand::ToggleWrongWords,
+        6 => ShellCommand::OpenSettings,
         _ => return,
     };
     cb(cmd);
@@ -109,6 +125,8 @@ pub struct ShellBridge {
     progress: Arc<Mutex<TaskbarProgress>>,
     is_on: Arc<AtomicBool>,
     is_busy: Arc<AtomicBool>,
+    is_standby: Arc<AtomicBool>,
+    last_toggles_bits: Arc<AtomicU8>,
 }
 
 impl ShellBridge {
@@ -119,7 +137,13 @@ impl ShellBridge {
     ) -> Result<Self> {
         let off_rgba = icon_render::render_keyboard_rgba(36, false);
         let on_rgba = icon_render::render_keyboard_rgba(36, true);
-        let tip = format_tray_tip(false, false, &initial_hotkey_label, TaskbarProgress::None);
+        let tip = format_tray_tip(
+            false,
+            false,
+            false,
+            &initial_hotkey_label,
+            TaskbarProgress::None,
+        );
         let tip_c = CString::new(tip.replace('\0', "")).unwrap_or_default();
         let cb_ptr = Box::into_raw(Box::new(on_cmd)) as *mut c_void;
 
@@ -148,17 +172,40 @@ impl ShellBridge {
             progress: Arc::new(Mutex::new(TaskbarProgress::None)),
             is_on: Arc::new(AtomicBool::new(false)),
             is_busy: Arc::new(AtomicBool::new(false)),
+            is_standby: Arc::new(AtomicBool::new(false)),
+            last_toggles_bits: Arc::new(AtomicU8::new(u8::MAX)),
         })
+    }
+
+    pub fn set_standby(&self, standby: bool) {
+        self.is_standby.store(standby, Ordering::Relaxed);
+    }
+
+    pub fn sync_toggles(
+        &self,
+        highlighted_only: bool,
+        fix_wrong_words: bool,
+        wrong_words_supported: bool,
+    ) {
+        let bits = pack_toggle_bits(highlighted_only, fix_wrong_words, wrong_words_supported);
+        if self.last_toggles_bits.swap(bits, Ordering::Relaxed) != bits {
+            unsafe {
+                macos_shell_sync_toggles(highlighted_only, fix_wrong_words, wrong_words_supported);
+            }
+        }
     }
 
     fn push_shell_sync(&self) {
         let is_on = self.is_on.load(Ordering::Relaxed);
         let is_busy = self.is_busy.load(Ordering::Relaxed);
+        let is_standby = self.is_standby.load(Ordering::Relaxed);
         let label = lock_unpoisoned(&self.hotkey_label).clone();
         let progress = *lock_unpoisoned(&self.progress);
-        let tip = format_tray_tip(is_on, is_busy, &label, progress);
+        let tip = format_tray_tip(is_on, is_busy, is_standby, &label, progress);
         let toggle_label = if is_busy {
             "Working..."
+        } else if is_standby {
+            "Load Model (Wake)"
         } else if is_on {
             "Turn Off"
         } else {
@@ -168,7 +215,13 @@ impl ShellBridge {
         let tip_c = CString::new(tip.replace('\0', "")).unwrap_or_default();
         let toggle_c = CString::new(toggle_label).unwrap_or_default();
         unsafe {
-            macos_shell_sync_state(is_on, is_busy, tip_c.as_ptr(), toggle_c.as_ptr());
+            macos_shell_sync_state(
+                is_on,
+                is_busy,
+                is_standby,
+                tip_c.as_ptr(),
+                toggle_c.as_ptr(),
+            );
         }
     }
 
@@ -357,6 +410,72 @@ pub fn set_window_dark_titlebar(ns_view_raw: isize, dark: bool) {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Installs or removes a LaunchAgent plist in ~/Library/LaunchAgents for login startup.
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    let home = std::env::var("HOME")
+        .map_err(|_| anyhow::anyhow!("Cannot resolve HOME directory"))?;
+    let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
+    let plist_path = agents_dir.join("com.llm-grammarly.app.plist");
+    if enabled {
+        std::fs::create_dir_all(&agents_dir)?;
+        let exe = std::env::current_exe()
+            .map_err(|e| anyhow::anyhow!("Cannot locate executable path: {e}"))?;
+        let exe_escaped = xml_escape(&exe.to_string_lossy());
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.llm-grammarly.app</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(&plist_path, plist)?;
+    } else if let Err(err) = std::fs::remove_file(&plist_path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+/// Opens a folder in macOS Finder.
+pub fn open_folder_in_explorer(path: &Path) -> Result<()> {
+    let status = std::process::Command::new("open").arg(path).status()?;
+    if !status.success() {
+        bail!("Could not open folder {}", path.display());
+    }
+    Ok(())
+}
+
+fn pack_toggle_bits(
+    highlighted_only: bool,
+    fix_wrong_words: bool,
+    wrong_words_supported: bool,
+) -> u8 {
+    (highlighted_only as u8)
+        | ((fix_wrong_words as u8) << 1)
+        | ((wrong_words_supported as u8) << 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,21 +483,26 @@ mod tests {
     #[test]
     fn format_tray_tip_reflects_state() {
         assert_eq!(
-            format_tray_tip(false, false, "Ctrl + Q", TaskbarProgress::None),
+            format_tray_tip(false, false, false, "Ctrl + Q", TaskbarProgress::None),
             "LLM Grammarly — Off"
         );
         assert_eq!(
-            format_tray_tip(true, false, "Ctrl + Shift + G", TaskbarProgress::None),
+            format_tray_tip(true, false, false, "Ctrl + Shift + G", TaskbarProgress::None),
             "LLM Grammarly — On (Ctrl + Shift + G)"
         );
         assert_eq!(
-            format_tray_tip(false, true, "Ctrl + Shift + G", TaskbarProgress::Indeterminate),
+            format_tray_tip(false, false, true, "Ctrl + Shift + G", TaskbarProgress::None),
+            "LLM Grammarly — Standby (Ctrl + Shift + G to wake)"
+        );
+        assert_eq!(
+            format_tray_tip(false, true, false, "Ctrl + Shift + G", TaskbarProgress::Indeterminate),
             "LLM Grammarly — Loading..."
         );
         assert_eq!(
             format_tray_tip(
                 false,
                 true,
+                false,
                 "Ctrl + Shift + G",
                 TaskbarProgress::Determinate {
                     current: 50,
@@ -387,5 +511,18 @@ mod tests {
             ),
             "LLM Grammarly — Downloading (25%)"
         );
+    }
+
+    #[test]
+    fn pack_toggle_bits_distinguishes_all_combinations() {
+        let mut seen = std::collections::HashSet::new();
+        for hl in [false, true] {
+            for ww in [false, true] {
+                for sup in [false, true] {
+                    assert!(seen.insert(pack_toggle_bits(hl, ww, sup)));
+                }
+            }
+        }
+        assert_eq!(seen.len(), 8);
     }
 }

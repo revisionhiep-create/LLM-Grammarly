@@ -1,5 +1,6 @@
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,27 +13,29 @@ use crate::backup::{
     check_file_not_locked, probe_dir_writable, resolve_backup_dir, ResolvedBackupDir,
 };
 use crate::config::{
-    default_backup_dir, default_model_dir, display_model_name, effective_model_dir,
-    ignore_word_collides, load_config, local_model_path, model_path_supports_rewrite_clarity,
+    default_backup_dir, default_model_dir, delete_cached_model_file, display_model_name,
+    effective_model_dir, format_idle_unload_label, ignore_word_collides, list_cached_models,
+    load_config, local_model_path, model_path_supports_rewrite_clarity,
     model_path_supports_wrong_word_fix, normalize_ignore_words, normalize_model_url,
     partial_download_path, preset_for_url, save_config, supports_rewrite_clarity,
-    supports_wrong_word_fix, AppConfig, ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState,
-    DIFF_POPUP_DISMISS_OPTIONS, MODEL_PRESETS,
+    supports_wrong_word_fix, AppConfig, CachedModelFile, ComputeMode, HotkeyBinding,
+    IgnoreWordEntry, WindowState, DIFF_POPUP_DISMISS_OPTIONS, IDLE_UNLOAD_OPTIONS, MODEL_PRESETS,
 };
 use crate::controller::{
     controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, LastFixDiff, SharedState,
 };
 use crate::doc_review::{
-    save_document, save_document_as, spawn_review_worker, DiffOp, DocFormat, DocWorkerEvent,
-    LoadedDocument, ReviewDecision, ReviewScope,
+    extract_ignorable_original_words, save_document, save_document_as, spawn_review_worker,
+    DiffOp, DocFormat, DocWorkerEvent, LoadedDocument, ReviewDecision, ReviewScope,
 };
 use crate::hotkey::HotkeyController;
 use crate::icon;
 use crate::icon_render;
 use crate::llm::{LlmHandle, PromptMode};
 use crate::taskbar::{
-    get_window_placement_state, pick_document_dialog, pick_folder_dialog, restore_window_position,
-    save_document_dialog, set_window_dark_titlebar, ShellBridge, ShellCommand, TaskbarProgress,
+    get_window_placement_state, open_folder_in_explorer, pick_document_dialog, pick_folder_dialog,
+    restore_window_position, save_document_dialog, set_launch_at_login, set_window_dark_titlebar,
+    ShellBridge, ShellCommand, TaskbarProgress,
 };
 use crate::widgets::{
     apply_theme_visuals, card_frame, chip_button, draw_neutral_progress_bar, font_regular,
@@ -69,6 +72,13 @@ struct IgnoreWordsUiState {
     confirm_clear_all: bool,
 }
 
+#[derive(Debug, Clone)]
+enum PendingDocAction {
+    CloseDoc,
+    LoadDoc(PathBuf),
+    QuitApp,
+}
+
 struct DocReviewUiState {
     doc: Option<LoadedDocument>,
     doc_generation: u64,
@@ -77,6 +87,10 @@ struct DocReviewUiState {
     scope: ReviewScope,
     current_batch: usize,
     side_by_side: bool,
+    show_changed_only: bool,
+    editing_item: Option<(usize, String)>,
+    pending_discard_action: Option<PendingDocAction>,
+    confirmed_quit: bool,
     running: bool,
     cancel: Option<Arc<AtomicBool>>,
     progress_batch: usize,
@@ -112,6 +126,10 @@ impl DocReviewUiState {
             scope: ReviewScope::OneBatch,
             current_batch: 0,
             side_by_side: false,
+            show_changed_only: false,
+            editing_item: None,
+            pending_discard_action: None,
+            confirmed_quit: false,
             running: false,
             cancel: None,
             progress_batch: 0,
@@ -142,6 +160,7 @@ enum HotkeyTarget {
     Fix,
     TogglePower,
     ToggleHighlight,
+    Rewrite,
 }
 
 struct FolderPickerGuard {
@@ -157,20 +176,24 @@ impl Drop for FolderPickerGuard {
 }
 
 struct ModelFileCache {
+    storage_dir: Option<PathBuf>,
     path: Option<PathBuf>,
     checked_at: Option<Instant>,
     cached_size: Option<u64>,
     part_size: Option<u64>,
+    cached_models: Vec<CachedModelFile>,
     last_phase_tag: u8,
 }
 
 impl Default for ModelFileCache {
     fn default() -> Self {
         Self {
+            storage_dir: None,
             path: None,
             checked_at: None,
             cached_size: None,
             part_size: None,
+            cached_models: Vec::new(),
             last_phase_tag: u8::MAX,
         }
     }
@@ -183,7 +206,8 @@ fn phase_tag(phase: &AppPhase) -> u8 {
         AppPhase::Loading => 2,
         AppPhase::On { .. } => 3,
         AppPhase::Fixing { .. } => 4,
-        AppPhase::Unloading => 5,
+        AppPhase::Standby => 5,
+        AppPhase::Unloading => 6,
     }
 }
 
@@ -194,17 +218,20 @@ impl ModelFileCache {
 
     fn get(
         &mut self,
+        storage_dir: &PathBuf,
         preview_path: Option<&PathBuf>,
         phase: &AppPhase,
     ) -> (Option<u64>, Option<u64>) {
         let tag = phase_tag(phase);
+        let dir_changed = self.storage_dir.as_ref() != Some(storage_dir);
         let path_changed = self.path.as_ref() != preview_path;
         let phase_changed = self.last_phase_tag != tag;
         let ttl_expired = self
             .checked_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
 
-        if path_changed || phase_changed || ttl_expired {
+        if dir_changed || path_changed || phase_changed || ttl_expired {
+            self.storage_dir = Some(storage_dir.clone());
             self.path = preview_path.cloned();
             self.last_phase_tag = tag;
             self.checked_at = Some(Instant::now());
@@ -216,9 +243,14 @@ impl ModelFileCache {
                 .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len())
                 .filter(|&sz| sz > 0);
+            self.cached_models = list_cached_models(storage_dir);
         }
 
         (self.cached_size, self.part_size)
+    }
+
+    fn models(&self) -> &[CachedModelFile] {
+        &self.cached_models
     }
 }
 
@@ -311,6 +343,9 @@ pub struct KeyboardLlmApp {
     shared_hotkey: Arc<Mutex<HotkeyBinding>>,
     shared_highlighted_only: Arc<AtomicBool>,
     shared_fix_wrong_words: Arc<AtomicBool>,
+    shared_model_supports_wrong_words: Arc<AtomicBool>,
+    shared_model_supports_rewrite_clarity: Arc<AtomicBool>,
+    shared_idle_unload_minutes: Arc<AtomicU32>,
     shared_show_notifications: Arc<AtomicBool>,
     shared_show_diff_popup: Arc<AtomicBool>,
     shared_diff_popup_dismiss: Arc<AtomicU32>,
@@ -331,12 +366,16 @@ pub struct KeyboardLlmApp {
     icon_tex_on: egui::TextureHandle,
     last_viewport_active: bool,
     applied_dark_mode: bool,
+    pending_start_minimized: bool,
     recording_hotkey: Option<HotkeyTarget>,
     hotkey_hint: Option<String>,
     browsing_folder: Arc<AtomicBool>,
     settings_open: bool,
     settings_tab: SettingsTab,
+    confirm_delete_model: Option<PathBuf>,
     last_fix_copied: Option<(&'static str, Instant)>,
+    history_index: usize,
+    seen_history_version: u64,
     active_tab: ActiveTab,
     doc_state: DocReviewUiState,
     ignore_state: IgnoreWordsUiState,
@@ -363,9 +402,14 @@ impl KeyboardLlmApp {
         let shared_hotkey = Arc::new(Mutex::new(config.hotkey));
         let shared_highlighted_only = Arc::new(AtomicBool::new(config.fix_highlighted_only));
         let shared_fix_wrong_words = Arc::new(AtomicBool::new(config.fix_wrong_words));
-        let initial_supports_wrong =
-            supports_wrong_word_fix(normalize_model_url(&config.model_url).ok().as_deref());
+        let norm_initial_url = normalize_model_url(&config.model_url).ok();
+        let initial_supports_wrong = supports_wrong_word_fix(norm_initial_url.as_deref());
+        let initial_supports_rewrite = supports_rewrite_clarity(norm_initial_url.as_deref());
         let shared_model_supports_wrong_words = Arc::new(AtomicBool::new(initial_supports_wrong));
+        let shared_model_supports_rewrite_clarity =
+            Arc::new(AtomicBool::new(initial_supports_rewrite));
+        let shared_standby = Arc::new(AtomicBool::new(false));
+        let shared_idle_unload_minutes = Arc::new(AtomicU32::new(config.idle_unload_minutes));
         let shared_show_notifications = Arc::new(AtomicBool::new(config.show_notifications));
         let shared_show_diff_popup = Arc::new(AtomicBool::new(config.show_diff_popup));
         let shared_diff_popup_dismiss =
@@ -426,6 +470,10 @@ impl KeyboardLlmApp {
                 Arc::new(move |cmd| {
                     let msg = match cmd {
                         ShellCommand::ToggleOnOff => CtrlCmd::ToggleOnOff,
+                        ShellCommand::TurnOff => CtrlCmd::TurnOff,
+                        ShellCommand::ToggleHighlightMode => CtrlCmd::ToggleHighlightMode,
+                        ShellCommand::ToggleWrongWords => CtrlCmd::ToggleWrongWords,
+                        ShellCommand::OpenSettings => CtrlCmd::OpenSettings,
                         ShellCommand::ShowWindow => CtrlCmd::ShowWindow,
                         ShellCommand::Quit => CtrlCmd::Quit,
                     };
@@ -448,6 +496,8 @@ impl KeyboardLlmApp {
             Arc::clone(&shared_highlighted_only),
             Arc::clone(&shared_fix_wrong_words),
             Arc::clone(&shared_model_supports_wrong_words),
+            Arc::clone(&shared_model_supports_rewrite_clarity),
+            Arc::clone(&shared_standby),
             Arc::clone(&shared_recording),
             Arc::clone(&doc_review_busy),
             Arc::new(move |evt| {
@@ -463,7 +513,11 @@ impl KeyboardLlmApp {
         let compute_ctrl = Arc::clone(&shared_compute_mode);
         let hk_ctrl = Arc::clone(&shared_hotkey);
         let hl_ctrl = Arc::clone(&shared_highlighted_only);
+        let ww_ctrl = Arc::clone(&shared_fix_wrong_words);
         let model_wrong_ctrl = Arc::clone(&shared_model_supports_wrong_words);
+        let model_rewrite_ctrl = Arc::clone(&shared_model_supports_rewrite_clarity);
+        let standby_ctrl = Arc::clone(&shared_standby);
+        let idle_ctrl = Arc::clone(&shared_idle_unload_minutes);
         let notif_ctrl = Arc::clone(&shared_show_notifications);
         let diff_popup_ctrl = Arc::clone(&shared_show_diff_popup);
         let diff_popup_dismiss_ctrl = Arc::clone(&shared_diff_popup_dismiss);
@@ -472,6 +526,7 @@ impl KeyboardLlmApp {
         let llm_ctrl = Arc::clone(&llm);
         let init_power_hk = config.toggle_power_hotkey;
         let init_hl_hk = config.toggle_highlight_hotkey;
+        let init_rw_hk = config.rewrite_hotkey;
         let tx_ctrl = ctrl_tx.clone();
         let shell_ctrl = shell.clone();
         let ctx_ctrl = cc.egui_ctx.clone();
@@ -489,8 +544,13 @@ impl KeyboardLlmApp {
                     hk_ctrl,
                     init_power_hk,
                     init_hl_hk,
+                    init_rw_hk,
                     hl_ctrl,
+                    ww_ctrl,
                     model_wrong_ctrl,
+                    model_rewrite_ctrl,
+                    standby_ctrl,
+                    idle_ctrl,
                     notif_ctrl,
                     diff_popup_ctrl,
                     diff_popup_dismiss_ctrl,
@@ -504,6 +564,21 @@ impl KeyboardLlmApp {
             })
             .expect("Failed to spawn controller thread");
 
+        if config.auto_load_on_launch {
+            if let Some(norm) = norm_initial_url.as_deref() {
+                let dir = effective_model_dir(&config);
+                if local_model_path(&dir, norm).exists() {
+                    let _ = ctrl_tx.send(CtrlCmd::TurnOn(
+                        norm.to_string(),
+                        dir,
+                        config.compute_mode,
+                    ));
+                }
+            }
+        }
+
+        let pending_start_minimized = config.start_minimized && shell.is_some();
+
         Self {
             config,
             url_input,
@@ -514,6 +589,9 @@ impl KeyboardLlmApp {
             shared_hotkey,
             shared_highlighted_only,
             shared_fix_wrong_words,
+            shared_model_supports_wrong_words,
+            shared_model_supports_rewrite_clarity,
+            shared_idle_unload_minutes,
             shared_show_notifications,
             shared_show_diff_popup,
             shared_diff_popup_dismiss,
@@ -534,12 +612,16 @@ impl KeyboardLlmApp {
             icon_tex_on: tex_on,
             last_viewport_active: false,
             applied_dark_mode: dark_mode,
+            pending_start_minimized,
             recording_hotkey: None,
             hotkey_hint: None,
             browsing_folder: Arc::new(AtomicBool::new(false)),
             settings_open: false,
             settings_tab: SettingsTab::General,
+            confirm_delete_model: None,
             last_fix_copied: None,
+            history_index: 0,
+            seen_history_version: 0,
             active_tab: ActiveTab::LiveFix,
             doc_state,
             ignore_state: IgnoreWordsUiState::default(),
@@ -664,7 +746,7 @@ impl KeyboardLlmApp {
         target: HotkeyTarget,
         candidate: HotkeyBinding,
     ) -> Option<&'static str> {
-        let existing: [(HotkeyTarget, &'static str, Option<HotkeyBinding>); 3] = [
+        let existing: [(HotkeyTarget, &'static str, Option<HotkeyBinding>); 4] = [
             (HotkeyTarget::Fix, "Fix", Some(self.config.hotkey)),
             (
                 HotkeyTarget::TogglePower,
@@ -675,6 +757,11 @@ impl KeyboardLlmApp {
                 HotkeyTarget::ToggleHighlight,
                 "Highlight mode",
                 self.config.toggle_highlight_hotkey,
+            ),
+            (
+                HotkeyTarget::Rewrite,
+                "Rewrite clarity",
+                self.config.rewrite_hotkey,
             ),
         ];
         existing
@@ -751,6 +838,13 @@ impl KeyboardLlmApp {
                                 .ctrl_tx
                                 .send(CtrlCmd::UpdateToggleHighlightHotkey(Some(candidate)));
                         }
+                        HotkeyTarget::Rewrite => {
+                            self.config.rewrite_hotkey = Some(candidate);
+                            self.save_current_config();
+                            let _ = self
+                                .ctrl_tx
+                                .send(CtrlCmd::UpdateRewriteHotkey(Some(candidate)));
+                        }
                     }
                     return;
                 }
@@ -764,12 +858,72 @@ impl KeyboardLlmApp {
         if hl_changed {
             self.config.fix_highlighted_only = latest_hl;
         }
+        let latest_ww = self.shared_fix_wrong_words.load(Ordering::Relaxed);
+        let ww_changed = self.config.fix_wrong_words != latest_ww;
+        if ww_changed {
+            self.config.fix_wrong_words = latest_ww;
+        }
         if hl_changed
+            || ww_changed
             || self.config_dirty_since.is_some()
             || self.config.window != self.last_saved_window
         {
             self.save_current_config();
             self.last_saved_window = self.config.window;
+        }
+    }
+
+    fn has_unsaved_doc_changes(&self) -> bool {
+        self.doc_state
+            .doc
+            .as_ref()
+            .is_some_and(LoadedDocument::has_unsaved_accepted_changes)
+    }
+
+    fn close_review_doc_now(&mut self) {
+        if self.doc_state.running {
+            self.doc_state.error =
+                Some("Cancel the active document review before closing this file.".to_string());
+            return;
+        }
+        self.doc_state.pending_start_after_load = None;
+        self.doc_state.pending_load_seen_busy = false;
+        self.doc_state.editing_item = None;
+        self.doc_state.doc = None;
+        self.doc_state.doc_generation = self.doc_state.doc_generation.wrapping_add(1);
+        self.doc_state.current_batch = 0;
+        self.doc_state.error = None;
+        self.doc_state.notice = None;
+    }
+
+    fn request_close_review_doc(&mut self) {
+        if self.doc_state.running {
+            self.doc_state.error =
+                Some("Cancel the active document review before closing this file.".to_string());
+            return;
+        }
+        if self.has_unsaved_doc_changes() {
+            self.doc_state.pending_discard_action = Some(PendingDocAction::CloseDoc);
+        } else {
+            self.close_review_doc_now();
+        }
+    }
+
+    fn request_load_review_doc(&mut self, path: PathBuf) {
+        if self.doc_state.running {
+            self.doc_state.error =
+                Some("Cancel the active document review before opening another file.".to_string());
+            return;
+        }
+        if self.doc_state.saving_as.load(Ordering::Relaxed) {
+            self.doc_state.error =
+                Some("Finish or cancel the Save As dialog before opening another file.".to_string());
+            return;
+        }
+        if self.has_unsaved_doc_changes() {
+            self.doc_state.pending_discard_action = Some(PendingDocAction::LoadDoc(path));
+        } else {
+            self.load_review_doc(path);
         }
     }
 
@@ -786,6 +940,7 @@ impl KeyboardLlmApp {
         }
         self.doc_state.pending_start_after_load = None;
         self.doc_state.pending_load_seen_busy = false;
+        self.doc_state.editing_item = None;
         self.doc_state.error = None;
         self.doc_state.notice = None;
         match LoadedDocument::load(path) {
@@ -811,6 +966,18 @@ impl KeyboardLlmApp {
             }
             Err(err) => {
                 self.doc_state.error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn execute_pending_doc_action(&mut self, action: PendingDocAction, ctx: &egui::Context) {
+        match action {
+            PendingDocAction::CloseDoc => self.close_review_doc_now(),
+            PendingDocAction::LoadDoc(path) => self.load_review_doc(path),
+            PendingDocAction::QuitApp => {
+                self.doc_state.confirmed_quit = true;
+                self.state.lock().unwrap().force_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -853,6 +1020,7 @@ impl KeyboardLlmApp {
             self.doc_state.error = Some(lock_err.to_string());
             return;
         }
+        self.doc_state.editing_item = None;
 
         let (work_items, total_batches) = doc.build_work_items(scope, self.doc_state.current_batch);
 
@@ -945,7 +1113,7 @@ impl KeyboardLlmApp {
 
         match phase {
             AppPhase::On { .. } => self.start_doc_review(scope, ctx),
-            AppPhase::Off => {
+            AppPhase::Off | AppPhase::Standby => {
                 if preview_cached {
                     self.state.lock().unwrap().error = None;
                     self.doc_state.error = None;
@@ -980,19 +1148,16 @@ impl KeyboardLlmApp {
         }
     }
 
-    fn perform_save(&mut self) {
+    fn perform_save(&mut self) -> bool {
         let Some(doc) = self.doc_state.doc.as_ref() else {
-            return;
+            return false;
         };
-        if !doc
-            .items
-            .iter()
-            .any(|it| it.decision == ReviewDecision::Accepted && it.has_change())
-        {
+        if !doc.has_unsaved_accepted_changes() {
             self.doc_state.notice =
                 Some("No accepted suggestions yet — click Accept on items to save.".to_string());
-            return;
+            return false;
         }
+        self.doc_state.editing_item = None;
 
         self.doc_state.resolved_backup = resolve_backup_dir(self.config.backup_dir.as_deref());
         self.doc_state.backup_dir_input =
@@ -1017,9 +1182,11 @@ impl KeyboardLlmApp {
                 }
                 self.doc_state.error = None;
                 self.doc_state.notice = Some(format!("Saved cleanly · Backup: {backup_name}"));
+                true
             }
             Err(err) => {
                 self.doc_state.error = Some(err.to_string());
+                false
             }
         }
     }
@@ -1063,7 +1230,7 @@ impl KeyboardLlmApp {
     ) {
         let picked_doc = self.doc_state.picked_doc_slot.lock().unwrap().take();
         if let Some(path) = picked_doc {
-            self.load_review_doc(path);
+            self.request_load_review_doc(path);
         }
 
         let picked_backup = self.doc_state.picked_backup_slot.lock().unwrap().take();
@@ -1082,7 +1249,7 @@ impl KeyboardLlmApp {
         {
             let dropped = ctx.input(|i| i.raw.dropped_files.clone());
             if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
-                self.load_review_doc(path);
+                self.request_load_review_doc(path);
             }
         }
 
@@ -1309,9 +1476,11 @@ impl KeyboardLlmApp {
                                     .file_name()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("document");
+                                let saving_as = self.doc_state.saving_as.load(Ordering::Relaxed);
+                                let mut close_clicked = false;
                                 ui.horizontal(|ui| {
                                     ui.label(text_semibold(
-                                        shorten_middle(fname, 36),
+                                        shorten_middle(fname, 30),
                                         13.5,
                                         theme.text_primary,
                                     ))
@@ -1319,6 +1488,28 @@ impl KeyboardLlmApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if ui
+                                                .add_enabled(
+                                                    !running && !saving_as,
+                                                    egui::Button::new(text_regular(
+                                                        "Close",
+                                                        11.5,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_subtle,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(48.0, 22.0)),
+                                                )
+                                                .on_hover_text("Close loaded document")
+                                                .clicked()
+                                            {
+                                                close_clicked = true;
+                                            }
                                             ui.label(text_regular(
                                                 format!(
                                                     "{} · {} batch{} · {} chunk{}",
@@ -1334,6 +1525,9 @@ impl KeyboardLlmApp {
                                         },
                                     );
                                 });
+                                if close_clicked {
+                                    self.request_close_review_doc();
+                                }
                             } else {
                                 let drop_rt = if is_hovering_drop {
                                     text_semibold(
@@ -1587,23 +1781,42 @@ impl KeyboardLlmApp {
                 });
 
                 // 2. Review / Diff Panel
-                if let Some(doc) = self.doc_state.doc.as_ref() {
-                    let batch_count = doc.batches.len();
-                    let cur_batch = if batch_count == 0 {
-                        0
-                    } else {
-                        self.doc_state.current_batch.min(batch_count - 1)
+                if self.doc_state.doc.is_some() {
+                    let (batch_count, cur_batch, cur_batch_words, accepted, pending_rev, flagged_pending, next_flagged) = {
+                        let doc = self.doc_state.doc.as_ref().unwrap();
+                        let batch_count = doc.batches.len();
+                        let cur_batch = if batch_count == 0 {
+                            0
+                        } else {
+                            self.doc_state.current_batch.min(batch_count - 1)
+                        };
+                        let cur_batch_words =
+                            doc.batches.get(cur_batch).map_or(0, |b| b.word_count);
+                        let (_reviewed, accepted, pending_rev, flagged_pending) = doc.stats();
+                        let next_flagged = if flagged_pending > 0 {
+                            doc.next_flagged_batch(cur_batch)
+                        } else {
+                            None
+                        };
+                        (
+                            batch_count,
+                            cur_batch,
+                            cur_batch_words,
+                            accepted,
+                            pending_rev,
+                            flagged_pending,
+                            next_flagged,
+                        )
                     };
-                    let cur_batch_words = doc.batches.get(cur_batch).map_or(0, |b| b.word_count);
                     self.doc_state.current_batch = cur_batch;
-                    let (_reviewed, accepted, pending_rev, flagged_pending) = doc.stats();
 
                     card_frame(theme).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
 
-                        // Navigation + Accept All in Batch
+                        // Navigation + Accept All / Reject All in Batch
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if ui
                                 .add_enabled(
                                     cur_batch > 0,
@@ -1615,19 +1828,20 @@ impl KeyboardLlmApp {
                                     .fill(theme.btn_sec_bg)
                                     .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
                                     .corner_radius(egui::CornerRadius::same(5))
-                                    .min_size(egui::vec2(54.0, 26.0)),
+                                    .min_size(egui::vec2(48.0, 26.0)),
                                 )
                                 .clicked()
                             {
                                 self.doc_state.current_batch = cur_batch.saturating_sub(1);
+                                self.doc_state.editing_item = None;
                             }
 
                             if batch_count == 0 {
                                 ui.label(text_bold("Batch 0 of 0", 13.5, theme.text_primary));
                             } else {
                                 ui.label(heading_with_subtitle(
-                                    &format!("Batch {} of {}", cur_batch + 1, batch_count),
-                                    &format!("({cur_batch_words} words)"),
+                                    &format!("Batch {}/{}", cur_batch + 1, batch_count),
+                                    &format!("({cur_batch_words}w)"),
                                     13.5,
                                     11.5,
                                     theme,
@@ -1645,39 +1859,66 @@ impl KeyboardLlmApp {
                                     .fill(theme.btn_sec_bg)
                                     .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
                                     .corner_radius(egui::CornerRadius::same(5))
-                                    .min_size(egui::vec2(54.0, 26.0)),
+                                    .min_size(egui::vec2(48.0, 26.0)),
                                 )
                                 .clicked()
                             {
                                 self.doc_state.current_batch = (cur_batch + 1).min(batch_count - 1);
+                                self.doc_state.editing_item = None;
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 if ui
                                     .add_enabled(
                                         !running && batch_count > 0,
                                         egui::Button::new(text_semibold(
-                                            "Accept All in Batch",
-                                            12.0,
+                                            "Reject All",
+                                            11.5,
+                                            theme.text_muted,
+                                        ))
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                        .corner_radius(egui::CornerRadius::same(5))
+                                        .min_size(egui::vec2(72.0, 26.0)),
+                                    )
+                                    .on_hover_text("Reject all suggested edits in this batch")
+                                    .clicked()
+                                {
+                                    if let Some(d) = self.doc_state.doc.as_mut() {
+                                        d.reject_all_in_batch(cur_batch);
+                                    }
+                                    self.doc_state.editing_item = None;
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        !running && batch_count > 0,
+                                        egui::Button::new(text_semibold(
+                                            "Accept All",
+                                            11.5,
                                             theme.text_primary,
                                         ))
                                         .fill(theme.btn_sec_bg)
                                         .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
                                         .corner_radius(egui::CornerRadius::same(5))
-                                        .min_size(egui::vec2(130.0, 26.0)),
+                                        .min_size(egui::vec2(76.0, 26.0)),
                                     )
+                                    .on_hover_text("Accept all suggested edits in this batch")
                                     .clicked()
                                 {
                                     if let Some(d) = self.doc_state.doc.as_mut() {
                                         d.accept_all_in_batch(cur_batch);
                                     }
+                                    self.doc_state.editing_item = None;
                                 }
                             });
                         });
 
-                        // Summary & optional side-by-side toggle on wide windows
+                        // Summary, flagged jump, filter & optional side-by-side toggle
                         let allow_sbs = ui.available_width() >= 700.0;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                             ui.label(text_regular(
                                 format!(
                                     "{accepted} accepted · {pending_rev} pending · {flagged_pending} flagged (>±25%)"
@@ -1685,241 +1926,441 @@ impl KeyboardLlmApp {
                                 11.5,
                                 theme.text_muted,
                             ));
+                            if let Some(target_batch) = next_flagged {
+                                if ui
+                                    .add(
+                                        egui::Button::new(text_semibold(
+                                            "Next Flagged ▸",
+                                            11.0,
+                                            theme.dot_busy,
+                                        ))
+                                        .fill(theme.bg_card)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme.dot_busy))
+                                        .corner_radius(egui::CornerRadius::same(5))
+                                        .min_size(egui::vec2(96.0, 22.0)),
+                                    )
+                                    .on_hover_text("Jump to the next batch with a >±25% length-change item")
+                                    .clicked()
+                                {
+                                    self.doc_state.current_batch = target_batch;
+                                    self.doc_state.editing_item = None;
+                                }
+                            }
+                            if chip_button(
+                                ui,
+                                theme,
+                                "Changed only",
+                                self.doc_state.show_changed_only,
+                                true,
+                                egui::vec2(90.0, 22.0),
+                                11.0,
+                            )
+                            .on_hover_text("Hide unchanged paragraphs in the current batch")
+                            .clicked()
+                            {
+                                self.doc_state.show_changed_only =
+                                    !self.doc_state.show_changed_only;
+                            }
                             if allow_sbs {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if chip_button(
-                                            ui,
-                                            theme,
-                                            "Side-by-side",
-                                            self.doc_state.side_by_side,
-                                            true,
-                                            egui::vec2(90.0, 24.0),
-                                            11.5,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.doc_state.side_by_side = true;
-                                        }
-                                        if chip_button(
-                                            ui,
-                                            theme,
-                                            "Inline",
-                                            !self.doc_state.side_by_side,
-                                            true,
-                                            egui::vec2(60.0, 24.0),
-                                            11.5,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.doc_state.side_by_side = false;
-                                        }
-                                    },
-                                );
+                                if chip_button(
+                                    ui,
+                                    theme,
+                                    "Inline",
+                                    !self.doc_state.side_by_side,
+                                    true,
+                                    egui::vec2(56.0, 22.0),
+                                    11.0,
+                                )
+                                .clicked()
+                                {
+                                    self.doc_state.side_by_side = false;
+                                }
+                                if chip_button(
+                                    ui,
+                                    theme,
+                                    "Side-by-side",
+                                    self.doc_state.side_by_side,
+                                    true,
+                                    egui::vec2(86.0, 22.0),
+                                    11.0,
+                                )
+                                .clicked()
+                                {
+                                    self.doc_state.side_by_side = true;
+                                }
                             }
                         });
 
                         // Collect item actions in this frame and apply after borrowing immutably
                         let mut item_actions: Vec<(usize, ReviewDecision)> = Vec::new();
-                        if let Some(batch) = self
+                        let mut manual_apply: Option<(usize, String)> = None;
+                        let mut start_edit: Option<(usize, String)> = None;
+                        let mut cancel_edit = false;
+                        let mut ignore_word_to_add: Option<String> = None;
+                        let mut visible_count = 0usize;
+                        let mut hidden_unchanged = 0usize;
+
+                        let batch_indices: Vec<usize> = self
                             .doc_state
                             .doc
                             .as_ref()
                             .and_then(|d| d.batches.get(cur_batch))
-                        {
-                            let items_ref = &self.doc_state.doc.as_ref().unwrap().items;
-                            for &item_idx in &batch.item_indices {
-                                let item = &items_ref[item_idx];
-                                egui::Frame::new()
-                                    .fill(theme.bg_callout)
-                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.spacing_mut().item_spacing.y = 6.0;
+                            .map(|b| b.item_indices.clone())
+                            .unwrap_or_default();
 
-                                        ui.horizontal(|ui| {
-                                            ui.label(text_bold(
-                                                format!("#{}", item.id + 1),
-                                                12.5,
-                                                theme.text_primary,
-                                            ));
-                                            let (status_lbl, status_col, status_bg) =
-                                                if item.error.is_some() {
-                                                    ("Error", theme.error_text, theme.error_bg)
-                                                } else if item.suggested.is_some()
-                                                    && !item.has_change()
-                                                {
-                                                    ("No changes", theme.text_muted, theme.bg_card)
-                                                } else {
-                                                    match item.decision {
-                                                        ReviewDecision::Accepted => (
-                                                            "Accepted",
-                                                            theme.dot_ready,
-                                                            theme.diff_ins_bg,
-                                                        ),
-                                                        ReviewDecision::Rejected => {
-                                                            ("Rejected", theme.text_muted, theme.bg_card)
-                                                        }
-                                                        ReviewDecision::Pending => {
-                                                            if item.suggested.is_some() {
-                                                                (
-                                                                    "Pending review",
-                                                                    theme.dot_busy,
-                                                                    theme.bg_card,
-                                                                )
-                                                            } else {
-                                                                (
-                                                                    "Not reviewed",
-                                                                    theme.dot_off,
-                                                                    theme.bg_card,
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                };
-                                            egui::Frame::new()
-                                                .fill(status_bg)
-                                                .stroke(egui::Stroke::new(
-                                                    1.0_f32,
-                                                    theme.border_subtle,
-                                                ))
-                                                .corner_radius(egui::CornerRadius::same(10))
-                                                .inner_margin(egui::Margin::symmetric(7, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(text_semibold(
-                                                        status_lbl,
-                                                        11.0,
-                                                        status_col,
-                                                    ));
-                                                });
+                        for item_idx in batch_indices {
+                            let item = &self.doc_state.doc.as_ref().unwrap().items[item_idx];
+                            if self.doc_state.show_changed_only
+                                && !item.has_change()
+                                && item.error.is_none()
+                            {
+                                hidden_unchanged += 1;
+                                continue;
+                            }
+                            visible_count += 1;
 
-                                            if let Some(pct) = item.length_delta_pct {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        egui::Frame::new()
-                                                            .fill(theme.bg_card)
-                                                            .stroke(egui::Stroke::new(
-                                                                1.0_f32,
-                                                                theme.dot_busy,
-                                                            ))
-                                                            .corner_radius(egui::CornerRadius::same(
-                                                                4,
-                                                            ))
-                                                            .inner_margin(egui::Margin::symmetric(
-                                                                6, 2,
-                                                            ))
-                                                            .show(ui, |ui| {
-                                                                ui.label(text_semibold(
-                                                                    format!(
-                                                                        "Length {pct:+.0}% — review"
-                                                                    ),
-                                                                    11.0,
-                                                                    theme.dot_busy,
-                                                                ));
-                                                            });
-                                                    },
-                                                );
-                                            }
-                                        });
+                            let is_editing = self
+                                .doc_state
+                                .editing_item
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == item_idx);
 
-                                        if let Some(err) = item.error.as_deref() {
-                                            ui.label(text_semibold(
-                                                format!("Error: {err}"),
-                                                12.0,
-                                                theme.error_text,
-                                            ));
-                                        } else if item.suggested.is_some() {
-                                            if !item.has_change() {
-                                                ui.label(text_regular(
-                                                    "No changes suggested.",
-                                                    11.5,
-                                                    theme.text_muted,
-                                                ));
-                                                ui.label(text_regular(
-                                                    &item.original,
-                                                    13.0,
-                                                    theme.text_primary,
-                                                ));
+                            egui::Frame::new()
+                                .fill(theme.bg_callout)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(text_bold(
+                                            format!("#{}", item.id + 1),
+                                            12.5,
+                                            theme.text_primary,
+                                        ));
+                                        let (status_lbl, status_col, status_bg) =
+                                            if item.error.is_some() {
+                                                ("Error", theme.error_text, theme.error_bg)
+                                            } else if item.suggested.is_some()
+                                                && !item.has_change()
+                                            {
+                                                ("No changes", theme.text_muted, theme.bg_card)
                                             } else {
-                                                let ops = &item.diff_ops;
-                                                if allow_sbs && self.doc_state.side_by_side {
-                                                    let (orig_job, sug_job) =
-                                                        build_side_diff_jobs(ops, theme);
-                                                    ui.columns(2, |cols| {
-                                                        cols[0].label(text_semibold(
-                                                            "Original",
-                                                            11.5,
-                                                            theme.text_muted,
-                                                        ));
-                                                        cols[0].label(orig_job);
-                                                        cols[1].label(text_semibold(
-                                                            "Suggested",
-                                                            11.5,
-                                                            theme.text_muted,
-                                                        ));
-                                                        cols[1].label(sug_job);
-                                                    });
-                                                } else {
-                                                    let job = build_inline_diff_job(ops, theme);
-                                                    ui.label(job);
+                                                match item.decision {
+                                                    ReviewDecision::Accepted => (
+                                                        "Accepted",
+                                                        theme.dot_ready,
+                                                        theme.diff_ins_bg,
+                                                    ),
+                                                    ReviewDecision::Rejected => (
+                                                        "Rejected",
+                                                        theme.text_muted,
+                                                        theme.bg_card,
+                                                    ),
+                                                    ReviewDecision::Pending => {
+                                                        if item.suggested.is_some() {
+                                                            (
+                                                                "Pending review",
+                                                                theme.dot_busy,
+                                                                theme.bg_card,
+                                                            )
+                                                        } else {
+                                                            (
+                                                                "Not reviewed",
+                                                                theme.dot_off,
+                                                                theme.bg_card,
+                                                            )
+                                                        }
+                                                    }
                                                 }
+                                            };
+                                        egui::Frame::new()
+                                            .fill(status_bg)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                theme.border_subtle,
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(10))
+                                            .inner_margin(egui::Margin::symmetric(7, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(text_semibold(
+                                                    status_lbl,
+                                                    11.0,
+                                                    status_col,
+                                                ));
+                                            });
 
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    if chip_button(
-                                                        ui,
-                                                        theme,
-                                                        "Accept",
-                                                        item.decision == ReviewDecision::Accepted,
-                                                        !running,
-                                                        egui::vec2(68.0, 24.0),
-                                                        11.5,
+                                        if let Some(pct) = item.length_delta_pct {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    egui::Frame::new()
+                                                        .fill(theme.bg_card)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            theme.dot_busy,
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(4))
+                                                        .inner_margin(egui::Margin::symmetric(
+                                                            6, 2,
+                                                        ))
+                                                        .show(ui, |ui| {
+                                                            ui.label(text_semibold(
+                                                                format!(
+                                                                    "Length {pct:+.0}% — review"
+                                                                ),
+                                                                11.0,
+                                                                theme.dot_busy,
+                                                            ));
+                                                        });
+                                                },
+                                            );
+                                        }
+                                    });
+
+                                    if is_editing {
+                                        if let Some((_, ref mut draft)) =
+                                            self.doc_state.editing_item
+                                        {
+                                            ui.add(
+                                                egui::TextEdit::multiline(draft)
+                                                    .desired_width(f32::INFINITY)
+                                                    .desired_rows(3)
+                                                    .margin(egui::Margin::symmetric(8, 6)),
+                                            );
+                                            let draft_clone = draft.clone();
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if primary_button(
+                                                    ui,
+                                                    theme,
+                                                    "Apply & Accept",
+                                                    !running,
+                                                    egui::vec2(108.0, 24.0),
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    manual_apply = Some((item_idx, draft_clone));
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(text_regular(
+                                                            "Cancel",
+                                                            11.5,
+                                                            theme.text_muted,
+                                                        ))
+                                                        .fill(egui::Color32::TRANSPARENT)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            theme.border_subtle,
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(5))
+                                                        .min_size(egui::vec2(60.0, 24.0)),
                                                     )
                                                     .clicked()
-                                                    {
-                                                        item_actions.push((
-                                                            item_idx,
-                                                            ReviewDecision::Accepted,
-                                                        ));
-                                                    }
-                                                    if chip_button(
-                                                        ui,
-                                                        theme,
-                                                        "Reject",
-                                                        item.decision == ReviewDecision::Rejected,
-                                                        !running,
-                                                        egui::vec2(64.0, 24.0),
-                                                        11.5,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        item_actions.push((
-                                                            item_idx,
-                                                            ReviewDecision::Rejected,
-                                                        ));
-                                                    }
-                                                });
-                                            }
-                                        } else {
+                                                {
+                                                    cancel_edit = true;
+                                                }
+                                            });
+                                        }
+                                    } else if let Some(err) = item.error.as_deref() {
+                                        ui.label(text_semibold(
+                                            format!("Error: {err}"),
+                                            12.0,
+                                            theme.error_text,
+                                        ));
+                                    } else if item.suggested.is_some() {
+                                        if !item.has_change() {
+                                            ui.label(text_regular(
+                                                "No changes suggested.",
+                                                11.5,
+                                                theme.text_muted,
+                                            ));
                                             ui.label(text_regular(
                                                 &item.original,
                                                 13.0,
-                                                theme.text_muted,
+                                                theme.text_primary,
                                             ));
+                                            ui.horizontal(|ui| {
+                                                if chip_button(
+                                                    ui,
+                                                    theme,
+                                                    "Edit",
+                                                    false,
+                                                    !running,
+                                                    egui::vec2(52.0, 24.0),
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    start_edit =
+                                                        Some((item_idx, item.original.clone()));
+                                                }
+                                            });
+                                        } else {
+                                            let ops = &item.diff_ops;
+                                            if allow_sbs && self.doc_state.side_by_side {
+                                                let (orig_job, sug_job) =
+                                                    build_side_diff_jobs(ops, theme);
+                                                ui.columns(2, |cols| {
+                                                    cols[0].label(text_semibold(
+                                                        "Original",
+                                                        11.5,
+                                                        theme.text_muted,
+                                                    ));
+                                                    cols[0].label(orig_job);
+                                                    cols[1].label(text_semibold(
+                                                        "Suggested",
+                                                        11.5,
+                                                        theme.text_muted,
+                                                    ));
+                                                    cols[1].label(sug_job);
+                                                });
+                                            } else {
+                                                let job = build_inline_diff_job(ops, theme);
+                                                ui.label(job);
+                                            }
+
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if chip_button(
+                                                    ui,
+                                                    theme,
+                                                    "Accept",
+                                                    item.decision == ReviewDecision::Accepted,
+                                                    !running,
+                                                    egui::vec2(68.0, 24.0),
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    item_actions.push((
+                                                        item_idx,
+                                                        ReviewDecision::Accepted,
+                                                    ));
+                                                }
+                                                if chip_button(
+                                                    ui,
+                                                    theme,
+                                                    "Reject",
+                                                    item.decision == ReviewDecision::Rejected,
+                                                    !running,
+                                                    egui::vec2(64.0, 24.0),
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    item_actions.push((
+                                                        item_idx,
+                                                        ReviewDecision::Rejected,
+                                                    ));
+                                                }
+                                                if chip_button(
+                                                    ui,
+                                                    theme,
+                                                    "Edit",
+                                                    false,
+                                                    !running,
+                                                    egui::vec2(52.0, 24.0),
+                                                    11.5,
+                                                )
+                                                .clicked()
+                                                {
+                                                    let initial = item
+                                                        .suggested
+                                                        .clone()
+                                                        .unwrap_or_else(|| item.original.clone());
+                                                    start_edit = Some((item_idx, initial));
+                                                }
+                                            });
+
+                                            let candidates = extract_ignorable_original_words(ops);
+                                            if let Some(w) = render_ignore_chips_row(
+                                                ui,
+                                                theme,
+                                                &self.config.ignore_words,
+                                                &candidates,
+                                            ) {
+                                                ignore_word_to_add = Some(w);
+                                            }
                                         }
+                                    } else {
+                                        ui.label(text_regular(
+                                            &item.original,
+                                            13.0,
+                                            theme.text_muted,
+                                        ));
+                                    }
+                                });
+                        }
+
+                        if visible_count == 0 && self.doc_state.show_changed_only {
+                            egui::Frame::new()
+                                .fill(theme.bg_callout)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(text_regular(
+                                            format!("No changes in this batch ({hidden_unchanged} unchanged hidden)."),
+                                            12.0,
+                                            theme.text_muted,
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(text_semibold(
+                                                            "Show all",
+                                                            11.5,
+                                                            theme.text_primary,
+                                                        ))
+                                                        .fill(theme.btn_sec_bg)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            theme.border_med,
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(5))
+                                                        .min_size(egui::vec2(68.0, 22.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.doc_state.show_changed_only = false;
+                                                }
+                                            },
+                                        );
                                     });
+                                });
+                        }
+
+                        if cancel_edit {
+                            self.doc_state.editing_item = None;
+                        }
+                        if let Some((idx, draft)) = manual_apply {
+                            if let Some(d) = self.doc_state.doc.as_mut() {
+                                d.apply_manual_edit(idx, draft);
                             }
+                            self.doc_state.editing_item = None;
+                        } else if let Some((idx, initial)) = start_edit {
+                            self.doc_state.editing_item = Some((idx, initial));
                         }
 
                         if let Some(d) = self.doc_state.doc.as_mut() {
                             for (idx, dec) in item_actions {
                                 d.items[idx].decision = dec;
+                            }
+                        }
+
+                        if let Some(word) = ignore_word_to_add {
+                            if self.add_single_ignore_word(word.clone()) {
+                                self.doc_state.notice =
+                                    Some(format!("Added \"{word}\" to Ignore Words."));
                             }
                         }
 
@@ -1941,7 +2382,7 @@ impl KeyboardLlmApp {
                                 )
                                 .clicked()
                             {
-                                self.perform_save();
+                                let _ = self.perform_save();
                             }
 
                             let saving_as = self.doc_state.saving_as.load(Ordering::Relaxed);
@@ -2037,8 +2478,8 @@ impl KeyboardLlmApp {
                     if self.doc_state.backup_open {
                         let is_custom_backup = self.config.backup_dir.is_some();
                         ui.horizontal(|ui| {
-                            let btn_space = if is_custom_backup { 162.0 } else { 100.0 };
-                            let edit_w = (ui.available_width() - btn_space).max(120.0);
+                            let btn_space = if is_custom_backup { 210.0 } else { 150.0 };
+                            let edit_w = (ui.available_width() - btn_space).max(110.0);
                             let dir_resp = ui.add_enabled(
                                 !running,
                                 egui::TextEdit::singleline(&mut self.doc_state.backup_dir_input)
@@ -2079,7 +2520,7 @@ impl KeyboardLlmApp {
                                     .fill(theme.btn_sec_bg)
                                     .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
                                     .corner_radius(egui::CornerRadius::same(6))
-                                    .min_size(egui::vec2(78.0, 27.0)),
+                                    .min_size(egui::vec2(72.0, 27.0)),
                                 )
                                 .clicked()
                             {
@@ -2102,6 +2543,31 @@ impl KeyboardLlmApp {
                                     });
                             }
 
+                            if ui
+                                .add(
+                                    egui::Button::new(text_semibold(
+                                        "Open",
+                                        11.5,
+                                        theme.text_primary,
+                                    ))
+                                    .fill(theme.btn_sec_bg)
+                                    .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .min_size(egui::vec2(50.0, 27.0)),
+                                )
+                                .on_hover_text("Open backup folder")
+                                .clicked()
+                            {
+                                let path = self.doc_state.resolved_backup.path.clone();
+                                if let Err(e) =
+                                    fs::create_dir_all(&path).map_err(anyhow::Error::from).and_then(
+                                        |()| open_folder_in_explorer(&path),
+                                    )
+                                {
+                                    self.doc_state.error = Some(e.to_string());
+                                }
+                            }
+
                             if is_custom_backup
                                 && ui
                                     .add_enabled(
@@ -2114,7 +2580,7 @@ impl KeyboardLlmApp {
                                         .fill(egui::Color32::TRANSPARENT)
                                         .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
                                         .corner_radius(egui::CornerRadius::same(6))
-                                        .min_size(egui::vec2(54.0, 27.0)),
+                                        .min_size(egui::vec2(50.0, 27.0)),
                                     )
                                     .clicked()
                             {
@@ -2197,15 +2663,31 @@ impl KeyboardLlmApp {
         self.save_current_config();
     }
 
+    fn add_single_ignore_word(&mut self, word: String) -> bool {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let entry = IgnoreWordEntry {
+            word: trimmed.to_string(),
+            match_case: false,
+            ignore_word_boundary: false,
+        };
+        if self
+            .config
+            .ignore_words
+            .iter()
+            .any(|existing| ignore_word_collides(existing, &entry))
+        {
+            return false;
+        }
+        self.config.ignore_words.push(entry);
+        self.sync_ignore_words();
+        true
+    }
+
     fn try_add_ignore_words(&mut self) {
-        let candidates: Vec<String> = self
-            .ignore_state
-            .word_input
-            .split('\n')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
+        let candidates = parse_ignore_words_input(&self.ignore_state.word_input);
 
         if candidates.is_empty() {
             self.ignore_state.notice = Some(("Enter a word or phrase first.".to_string(), true));
@@ -2294,7 +2776,7 @@ impl KeyboardLlmApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.ignore_state.word_input)
                                 .desired_width(edit_w)
-                                .hint_text("Enter a word or phrase (e.g. ShadowFox, corpa)")
+                                .hint_text("Enter words or phrases (comma or line separated)")
                                 .margin(egui::Margin::symmetric(8, 6)),
                         );
                         if resp.changed() {
@@ -2620,6 +3102,7 @@ impl KeyboardLlmApp {
     fn close_settings(&mut self) {
         self.settings_open = false;
         self.ignore_state.confirm_clear_all = false;
+        self.confirm_delete_model = None;
         if self.recording_hotkey.is_some() {
             self.recording_hotkey = None;
             self.shared_recording.store(false, Ordering::Relaxed);
@@ -2668,15 +3151,25 @@ impl KeyboardLlmApp {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_last_fix_diff_card(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         theme: &ThemeColors,
-        last_fix: Option<&LastFixDiff>,
+        history: &VecDeque<LastFixDiff>,
         is_on: bool,
+        is_standby: bool,
         cached_model: bool,
     ) {
+        let total_hist = history.len();
+        if total_hist > 0 {
+            self.history_index = self.history_index.min(total_hist - 1);
+        } else {
+            self.history_index = 0;
+        }
+        let last_fix = history.get(self.history_index);
+
         let avail_outer = (ui.available_height() - 30.0).max(0.0);
         let card_inner_min = (avail_outer - 26.0).max(44.0);
         card_frame(theme).show(ui, |ui| {
@@ -2694,6 +3187,44 @@ impl KeyboardLlmApp {
 
             ui.horizontal(|ui| {
                 ui.label(text_bold("Last Fix Diff", 14.5, theme.text_primary));
+                if total_hist > 1 {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add_enabled(
+                            self.history_index > 0,
+                            egui::Button::new(text_semibold("‹", 12.0, theme.text_primary))
+                                .fill(theme.btn_sec_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .min_size(egui::vec2(20.0, 20.0)),
+                        )
+                        .on_hover_text("Newer fix")
+                        .clicked()
+                    {
+                        self.history_index = self.history_index.saturating_sub(1);
+                        self.last_fix_copied = None;
+                    }
+                    ui.label(text_regular(
+                        format!("{}/{}", self.history_index + 1, total_hist),
+                        11.5,
+                        theme.text_muted,
+                    ));
+                    if ui
+                        .add_enabled(
+                            self.history_index + 1 < total_hist,
+                            egui::Button::new(text_semibold("›", 12.0, theme.text_primary))
+                                .fill(theme.btn_sec_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .min_size(egui::vec2(20.0, 20.0)),
+                        )
+                        .on_hover_text("Older fix")
+                        .clicked()
+                    {
+                        self.history_index = (self.history_index + 1).min(total_hist - 1);
+                        self.last_fix_copied = None;
+                    }
+                }
                 if let Some(lf) = last_fix {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2704,7 +3235,8 @@ impl KeyboardLlmApp {
                             )
                             .clicked()
                         {
-                            self.state.lock().unwrap().last_fix = None;
+                            self.state.lock().unwrap().clear_fix_history();
+                            self.history_index = 0;
                             self.last_fix_copied = None;
                         }
 
@@ -2758,7 +3290,9 @@ impl KeyboardLlmApp {
             });
 
             if let Some(lf) = last_fix {
-                let fix_lbl = if lf.change_count == 1 {
+                let fix_lbl = if lf.is_rewrite {
+                    "Rewritten".to_string()
+                } else if lf.change_count == 1 {
                     "1 fix".to_string()
                 } else {
                     format!("{} fixes", lf.change_count)
@@ -2778,6 +3312,7 @@ impl KeyboardLlmApp {
 
             hairline_divider(ui, theme);
 
+            let mut ignore_word_to_add: Option<String> = None;
             let scroll_h = ui.available_height().max(26.0);
             ui.allocate_ui(egui::vec2(ui.available_width(), scroll_h), |ui| {
                 egui::ScrollArea::vertical()
@@ -2808,15 +3343,32 @@ impl KeyboardLlmApp {
                                         ui.label(build_inline_diff_job(ops, theme));
                                     });
                             }
+                            let all_ops: Vec<DiffOp> = lf
+                                .paragraphs
+                                .iter()
+                                .flat_map(|(_, ops, _)| ops.iter().cloned())
+                                .collect();
+                            let candidates = extract_ignorable_original_words(&all_ops);
+                            ignore_word_to_add = render_ignore_chips_row(
+                                ui,
+                                theme,
+                                &self.config.ignore_words,
+                                &candidates,
+                            );
                         } else {
                             let hint = if is_on {
                                 format!(
                                     "Press {} in any app to fix your text — your full word diff will appear here.",
                                     self.config.hotkey.display_label()
                                 )
+                            } else if is_standby {
+                                format!(
+                                    "Model is in standby (RAM/VRAM free). Press {} in any app to wake and fix automatically.",
+                                    self.config.hotkey.display_label()
+                                )
                             } else if cached_model {
                                 format!(
-                                    "Click Off in the top-right to load the model into memory, then press {} in any app.",
+                                    "Click Turn On above (or Off in the header) to load the model, then press {} in any app.",
                                     self.config.hotkey.display_label()
                                 )
                             } else {
@@ -2827,6 +3379,13 @@ impl KeyboardLlmApp {
                         }
                     });
             });
+
+            if let Some(word) = ignore_word_to_add {
+                if self.add_single_ignore_word(word.clone()) {
+                    self.state.lock().unwrap().notice =
+                        format!("Added \"{word}\" to Ignore Words");
+                }
+            }
         });
     }
 
@@ -2879,6 +3438,33 @@ impl KeyboardLlmApp {
                 AppPhase::Fixing { .. } => {
                     let _ = power_switch_row(ui, theme, "Fixing text...", true, false, true);
                 }
+                AppPhase::Standby => {
+                    if power_switch_row(
+                        ui,
+                        theme,
+                        "Standby · RAM/VRAM free (click to load)",
+                        false,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.trigger_turn_on();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(text_regular(
+                                "Turn Off completely (disable hotkeys)",
+                                11.5,
+                                theme.text_muted,
+                            ))
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.ctrl_tx.send(CtrlCmd::TurnOff);
+                    }
+                }
                 AppPhase::Unloading => {
                     let _ = power_switch_row(ui, theme, "Unloading model...", false, false, true);
                 }
@@ -2888,6 +3474,10 @@ impl KeyboardLlmApp {
                 AppPhase::On { backend_desc } => format!(
                     "Model is loaded in {backend_desc} memory for instant fixes. Turning off unloads the model and frees RAM/VRAM immediately."
                 ),
+                AppPhase::Standby => {
+                    "Model was unloaded while idle to save RAM/VRAM. Your hotkeys stay active and will reload the model automatically."
+                        .to_string()
+                }
                 AppPhase::Off if cached_size.is_some() => {
                     "Model is currently unloaded (RAM/VRAM free). Turn on to load it into memory, or click the Off pill in the header."
                         .to_string()
@@ -2896,6 +3486,54 @@ impl KeyboardLlmApp {
                     .to_string(),
             };
             ui.label(text_regular(flavor, 11.5, theme.text_muted));
+
+            if ui
+                .checkbox(
+                    &mut self.config.auto_load_on_launch,
+                    text_regular("Auto-load model on launch", 12.5, theme.text_primary),
+                )
+                .on_hover_text("Automatically load the cached model when the app opens")
+                .changed()
+            {
+                self.save_current_config();
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(text_regular("Idle auto-unload:", 12.5, theme.text_muted));
+                let mut changed = false;
+                let combo_resp = egui::ComboBox::from_id_salt("idle_unload_minutes")
+                    .width(110.0)
+                    .selected_text(text_regular(
+                        format_idle_unload_label(self.config.idle_unload_minutes),
+                        12.0,
+                        theme.text_primary,
+                    ))
+                    .show_ui(ui, |ui| {
+                        for &mins in IDLE_UNLOAD_OPTIONS {
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.idle_unload_minutes,
+                                    mins,
+                                    format_idle_unload_label(mins),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                combo_resp.response.on_hover_text(
+                    "Automatically enter Standby and free RAM/VRAM after inactivity. Pressing your hotkey wakes and reloads the model automatically.",
+                );
+                if changed {
+                    self.shared_idle_unload_minutes
+                        .store(self.config.idle_unload_minutes, Ordering::Relaxed);
+                    let _ = self
+                        .ctrl_tx
+                        .send(CtrlCmd::UpdateIdleUnload(self.config.idle_unload_minutes));
+                    self.save_current_config();
+                }
+            });
             if let Some(err_msg) = error {
                 self.render_error_banner(ui, theme, err_msg);
             }
@@ -2979,6 +3617,34 @@ impl KeyboardLlmApp {
                 .changed()
             {
                 self.save_current_config();
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.config.start_minimized,
+                    text_regular("Start minimized to menu bar", 12.5, theme.text_primary),
+                )
+                .on_hover_text("Hide the main window into the menu bar when launched")
+                .changed()
+            {
+                self.save_current_config();
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.config.launch_at_login,
+                    text_regular("Launch at login", 12.5, theme.text_primary),
+                )
+                .on_hover_text("Start LLM Grammarly automatically when you sign in to macOS")
+                .changed()
+            {
+                let target = self.config.launch_at_login;
+                if let Err(err) = set_launch_at_login(target) {
+                    self.config.launch_at_login = !target;
+                    self.state.lock().unwrap().error = Some(err.to_string());
+                } else {
+                    self.save_current_config();
+                }
             }
 
             if ui
@@ -3092,6 +3758,25 @@ impl KeyboardLlmApp {
                     let _ = self
                         .ctrl_tx
                         .send(CtrlCmd::UpdateToggleHighlightHotkey(None));
+                }
+                HotkeyRowAction::None => {}
+            }
+
+            match render_hotkey_row(
+                ui,
+                theme,
+                self.config.rewrite_hotkey.map(|b| b.display_label()),
+                "Rewrite clarity",
+                self.recording_hotkey == Some(HotkeyTarget::Rewrite),
+                is_busy_hotkey,
+                self.config.rewrite_hotkey.map(|_| "Clear"),
+                "Set Hotkey",
+            ) {
+                HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::Rewrite),
+                HotkeyRowAction::Secondary => {
+                    self.config.rewrite_hotkey = None;
+                    self.save_current_config();
+                    let _ = self.ctrl_tx.send(CtrlCmd::UpdateRewriteHotkey(None));
                 }
                 HotkeyRowAction::None => {}
             }
@@ -3316,8 +4001,8 @@ impl KeyboardLlmApp {
             });
 
             ui.horizontal(|ui| {
-                let btn_space = if is_custom_dir { 162.0 } else { 100.0 };
-                let edit_w = (ui.available_width() - btn_space).max(120.0);
+                let btn_space = if is_custom_dir { 210.0 } else { 150.0 };
+                let edit_w = (ui.available_width() - btn_space).max(110.0);
                 let dir_resp = ui.add_enabled(
                     !is_downloading,
                     egui::TextEdit::singleline(&mut self.dir_input)
@@ -3347,7 +4032,7 @@ impl KeyboardLlmApp {
                             .fill(theme.btn_sec_bg)
                             .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
                             .corner_radius(egui::CornerRadius::same(6))
-                            .min_size(egui::vec2(78.0, 27.0)),
+                            .min_size(egui::vec2(72.0, 27.0)),
                     )
                     .clicked()
                 {
@@ -3368,6 +4053,26 @@ impl KeyboardLlmApp {
                         });
                 }
 
+                if ui
+                    .add(
+                        egui::Button::new(text_semibold("Open", 11.5, theme.text_primary))
+                            .fill(theme.btn_sec_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(egui::vec2(50.0, 27.0)),
+                    )
+                    .on_hover_text("Open model storage folder")
+                    .clicked()
+                {
+                    let dir = self.current_storage_dir();
+                    if let Err(e) = fs::create_dir_all(&dir)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|()| open_folder_in_explorer(&dir))
+                    {
+                        self.state.lock().unwrap().error = Some(e.to_string());
+                    }
+                }
+
                 if is_custom_dir
                     && ui
                         .add_enabled(
@@ -3376,13 +4081,157 @@ impl KeyboardLlmApp {
                                 .fill(egui::Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
                                 .corner_radius(egui::CornerRadius::same(6))
-                                .min_size(egui::vec2(54.0, 27.0)),
+                                .min_size(egui::vec2(50.0, 27.0)),
                         )
                         .clicked()
                 {
                     self.apply_storage_dir(default_model_dir());
                 }
             });
+
+            // Downloaded Models disk manager
+            let active_path_opt = self.state.lock().unwrap().active_model_path.clone();
+            let cached_list: Vec<CachedModelFile> = self.file_cache.models().to_vec();
+            if !cached_list.is_empty() {
+                ui.add_space(2.0);
+                hairline_divider(ui, theme);
+                ui.add_space(2.0);
+
+                let total_bytes: u64 = cached_list.iter().map(|m| m.size_bytes).sum();
+                ui.horizontal(|ui| {
+                    ui.label(text_bold("Downloaded Models", 13.5, theme.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(text_regular(
+                            format!(
+                                "{} file{} · {}",
+                                cached_list.len(),
+                                if cached_list.len() == 1 { "" } else { "s" },
+                                format_bytes(total_bytes)
+                            ),
+                            11.5,
+                            theme.text_muted,
+                        ));
+                    });
+                });
+
+                let mut delete_now: Option<PathBuf> = None;
+                for m in &cached_list {
+                    let is_active = active_path_opt.as_ref() == Some(&m.path);
+                    let is_confirming = self.confirm_delete_model.as_ref() == Some(&m.path);
+                    egui::Frame::new()
+                        .fill(theme.bg_callout)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(text_semibold(
+                                    shorten_middle(&m.file_name, 26),
+                                    12.0,
+                                    theme.text_primary,
+                                ))
+                                .on_hover_text(&m.file_name);
+                                ui.label(text_regular(
+                                    format_bytes(m.size_bytes),
+                                    11.0,
+                                    theme.text_muted,
+                                ));
+                                if is_active {
+                                    ui.label(text_semibold("Active", 11.0, theme.dot_ready));
+                                } else if m.is_partial {
+                                    ui.label(text_semibold("Partial", 11.0, theme.dot_busy));
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_confirming {
+                                            if ui
+                                                .add_enabled(
+                                                    !is_downloading && !is_active,
+                                                    egui::Button::new(text_semibold(
+                                                        "Confirm?",
+                                                        11.0,
+                                                        theme.error_text,
+                                                    ))
+                                                    .fill(theme.error_bg)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.error_border,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(66.0, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                delete_now = Some(m.path.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(text_regular(
+                                                        "Cancel",
+                                                        11.0,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_subtle,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(50.0, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.confirm_delete_model = None;
+                                            }
+                                        } else if ui
+                                            .add_enabled(
+                                                !is_downloading && !is_active,
+                                                egui::Button::new(text_regular(
+                                                    "Delete",
+                                                    11.0,
+                                                    if is_active {
+                                                        theme.text_subtle
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ))
+                                                .fill(egui::Color32::TRANSPARENT)
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    theme.border_subtle,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(5))
+                                                .min_size(egui::vec2(54.0, 22.0)),
+                                            )
+                                            .on_hover_text(if is_active {
+                                                "Unload the active model before deleting"
+                                            } else {
+                                                "Delete cached file from disk"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.confirm_delete_model = Some(m.path.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                if let Some(path) = delete_now {
+                    self.confirm_delete_model = None;
+                    if let Err(err) = delete_cached_model_file(&path) {
+                        self.state.lock().unwrap().error =
+                            Some(format!("Failed to delete {}: {err}", path.display()));
+                    } else {
+                        self.file_cache.invalidate();
+                    }
+                }
+            }
 
             if let Some(err_msg) = error {
                 self.render_error_banner(ui, theme, err_msg);
@@ -3439,6 +4288,11 @@ impl KeyboardLlmApp {
 
                 ui.horizontal(|ui| {
                     ui.label(text_bold("Settings", 17.0, theme.text_primary));
+                    ui.label(text_regular(
+                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                        11.5,
+                        theme.text_subtle,
+                    ));
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
@@ -3559,13 +4413,167 @@ impl KeyboardLlmApp {
             self.close_settings();
         }
     }
+
+    fn render_unsaved_doc_modal(&mut self, ctx: &egui::Context, theme: &ThemeColors) {
+        let Some(action) = self.doc_state.pending_discard_action.clone() else {
+            return;
+        };
+        let is_quit = matches!(action, PendingDocAction::QuitApp);
+        let backdrop_alpha = if self.config.dark_mode { 145 } else { 90 };
+        let modal_id = egui::Id::new("unsaved_doc_modal");
+        let modal_frame = egui::Frame::new()
+            .fill(theme.bg_window)
+            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16));
+
+        let mut choice: Option<u8> = None;
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(egui::Modal::default_area(modal_id).order(egui::Order::Foreground))
+            .backdrop_color(egui::Color32::from_black_alpha(backdrop_alpha))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
+
+                ui.label(text_bold(
+                    "Unsaved Accepted Changes",
+                    15.5,
+                    theme.text_primary,
+                ));
+                ui.label(text_regular(
+                    "You have accepted edits in Review Docs that haven't been saved to disk yet.",
+                    12.5,
+                    theme.text_muted,
+                ));
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let save_lbl = if is_quit {
+                        "Save & Quit"
+                    } else {
+                        "Save & Continue"
+                    };
+                    if primary_button(
+                        ui,
+                        theme,
+                        save_lbl,
+                        true,
+                        egui::vec2(126.0, 28.0),
+                        12.0,
+                    )
+                    .clicked()
+                    {
+                        choice = Some(1);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(text_semibold("Discard", 12.0, theme.error_text))
+                                .fill(theme.error_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.error_border))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(82.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        choice = Some(2);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(text_regular("Cancel", 12.0, theme.text_muted))
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(68.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        choice = Some(3);
+                    }
+                });
+            });
+
+        let esc = modal_resp.is_top_modal
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc || modal_resp.backdrop_response.clicked() || choice == Some(3) {
+            self.doc_state.pending_discard_action = None;
+        } else if choice == Some(1) {
+            if self.perform_save() {
+                self.doc_state.pending_discard_action = None;
+                self.execute_pending_doc_action(action, ctx);
+            } else {
+                self.doc_state.pending_discard_action = None;
+                self.active_tab = ActiveTab::ReviewDocs;
+            }
+        } else if choice == Some(2) {
+            self.doc_state.pending_discard_action = None;
+            self.execute_pending_doc_action(action, ctx);
+        }
+    }
+}
+
+pub fn parse_ignore_words_input(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn render_ignore_chips_row(
+    ui: &mut egui::Ui,
+    theme: &ThemeColors,
+    existing: &[IgnoreWordEntry],
+    candidates: &[String],
+) -> Option<String> {
+    let available: Vec<&String> = candidates
+        .iter()
+        .filter(|w| {
+            let probe = IgnoreWordEntry {
+                word: (*w).clone(),
+                match_case: false,
+                ignore_word_boundary: false,
+            };
+            !existing.iter().any(|e| ignore_word_collides(e, &probe))
+        })
+        .collect();
+    if available.is_empty() {
+        return None;
+    }
+
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+        ui.label(text_regular("Ignore:", 11.0, theme.text_subtle));
+        for word in available {
+            if ui
+                .add(
+                    egui::Button::new(text_regular(
+                        format!("+ {word}"),
+                        11.0,
+                        theme.text_muted,
+                    ))
+                    .fill(theme.bg_card)
+                    .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .min_size(egui::vec2(28.0, 20.0)),
+                )
+                .on_hover_text(format!("Add \"{word}\" to Ignore Words"))
+                .clicked()
+            {
+                clicked = Some(word.clone());
+            }
+        }
+    });
+    clicked
 }
 
 fn build_inline_diff_job(ops: &[DiffOp], theme: &ThemeColors) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let font_reg = font_regular(13.0);
     let font_ins = font_semibold(13.0);
-    for op in ops {
+    let font_arrow = font_regular(11.5);
+    for (idx, op) in ops.iter().enumerate() {
         match op {
             DiffOp::Equal(s) => {
                 job.append(
@@ -3590,6 +4598,19 @@ fn build_inline_diff_job(ops: &[DiffOp], theme: &ThemeColors) -> egui::text::Lay
                         ..Default::default()
                     },
                 );
+                if !s.trim().is_empty()
+                    && matches!(ops.get(idx + 1), Some(DiffOp::Insert(ins)) if !ins.trim().is_empty())
+                {
+                    job.append(
+                        " → ",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_arrow.clone(),
+                            color: theme.text_subtle,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
             DiffOp::Insert(s) => {
                 job.append(
@@ -3679,6 +4700,13 @@ impl Drop for KeyboardLlmApp {
 
 impl eframe::App for KeyboardLlmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_start_minimized {
+            self.pending_start_minimized = false;
+            if let Some(shell) = self.shell.as_ref() {
+                shell.hide_window();
+            }
+        }
+
         self.track_window_geometry(ctx);
         self.flush_dirty_config(false);
         if self
@@ -3699,6 +4727,12 @@ impl eframe::App for KeyboardLlmApp {
                 if let Some(shell) = self.shell.as_ref() {
                     shell.hide_window();
                 }
+            } else if !force_quit
+                && !self.doc_state.confirmed_quit
+                && self.has_unsaved_doc_changes()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.doc_state.pending_discard_action = Some(PendingDocAction::QuitApp);
             } else {
                 crate::taskbar::begin_shutdown();
                 if let Some(cancel) = self.doc_state.cancel.as_ref() {
@@ -3722,9 +4756,13 @@ impl eframe::App for KeyboardLlmApp {
             hotkey_revert,
             toggle_power_hotkey_revert,
             toggle_highlight_hotkey_revert,
+            rewrite_hotkey_revert,
             highlight_sync,
-            last_fix,
+            wrong_words_sync,
+            fix_history,
+            fix_history_version,
             open_last_fix_panel,
+            open_settings_panel,
         ) = {
             let mut s = self.state.lock().unwrap();
             (
@@ -3737,14 +4775,25 @@ impl eframe::App for KeyboardLlmApp {
                 s.hotkey_revert.take(),
                 s.toggle_power_hotkey_revert.take(),
                 s.toggle_highlight_hotkey_revert.take(),
+                s.rewrite_hotkey_revert.take(),
                 s.highlight_sync.take(),
-                s.last_fix.clone(),
+                s.wrong_words_sync.take(),
+                s.fix_history.clone(),
+                s.fix_history_version,
                 std::mem::take(&mut s.open_last_fix_panel),
+                std::mem::take(&mut s.open_settings_panel),
             )
         };
+        if fix_history_version != self.seen_history_version {
+            self.seen_history_version = fix_history_version;
+            self.history_index = 0;
+        }
         if open_last_fix_panel {
             self.active_tab = ActiveTab::LiveFix;
             self.close_settings();
+        }
+        if open_settings_panel {
+            self.open_settings(SettingsTab::General);
         }
 
         if let Some(folder) = picked_folder {
@@ -3764,9 +4813,19 @@ impl eframe::App for KeyboardLlmApp {
             self.config.toggle_highlight_hotkey = prev_hl_hk;
             config_dirty = true;
         }
+        if let Some(prev_rw_hk) = rewrite_hotkey_revert {
+            self.config.rewrite_hotkey = prev_rw_hk;
+            config_dirty = true;
+        }
         if let Some(hl) = highlight_sync {
             if self.config.fix_highlighted_only != hl {
                 self.config.fix_highlighted_only = hl;
+                config_dirty = true;
+            }
+        }
+        if let Some(ww) = wrong_words_sync {
+            if self.config.fix_wrong_words != ww {
+                self.config.fix_wrong_words = ww;
                 config_dirty = true;
             }
         }
@@ -3778,6 +4837,7 @@ impl eframe::App for KeyboardLlmApp {
         let doc_busy = self.doc_review_busy.load(Ordering::Relaxed);
 
         let is_on = phase.is_on();
+        let is_standby = matches!(phase, AppPhase::Standby);
         if is_on != self.last_viewport_active {
             self.last_viewport_active = is_on;
             ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(
@@ -3790,7 +4850,9 @@ impl eframe::App for KeyboardLlmApp {
         let preview_path = normalized_preview
             .as_deref()
             .map(|u| local_model_path(&storage_dir, u));
-        let (cached_size, part_size) = self.file_cache.get(preview_path.as_ref(), &phase);
+        let (cached_size, part_size) =
+            self.file_cache
+                .get(&storage_dir, preview_path.as_ref(), &phase);
         let part_path = preview_path.as_ref().map(|p| partial_download_path(p));
         let is_different_from_active =
             is_on && preview_path.is_some() && preview_path != active_model_path;
@@ -3811,6 +4873,17 @@ impl eframe::App for KeyboardLlmApp {
         } else {
             supports_rewrite_clarity(normalized_preview.as_deref())
         };
+        self.shared_model_supports_wrong_words
+            .store(model_supports_wrong_words, Ordering::Relaxed);
+        self.shared_model_supports_rewrite_clarity
+            .store(model_supports_rewrite_clarity, Ordering::Relaxed);
+        if let Some(sh) = self.shell.as_ref() {
+            sh.sync_toggles(
+                self.config.fix_highlighted_only,
+                self.config.fix_wrong_words,
+                model_supports_wrong_words,
+            );
+        }
 
         if self.config.dark_mode != self.applied_dark_mode {
             apply_theme_visuals(ctx, self.config.dark_mode);
@@ -3860,6 +4933,13 @@ impl eframe::App for KeyboardLlmApp {
                                 "Off".to_string(),
                                 true,
                                 "Model unloaded (RAM/VRAM free) — click to load model and turn on Live Fix"
+                                    .to_string(),
+                            ),
+                            AppPhase::Standby => (
+                                theme.dot_busy,
+                                "Standby".to_string(),
+                                true,
+                                "Standby (RAM/VRAM free, hotkeys active) — click to load model into memory"
                                     .to_string(),
                             ),
                             AppPhase::Downloading {
@@ -4234,6 +5314,89 @@ impl eframe::App for KeyboardLlmApp {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 7.0);
 
+                            if matches!(phase, AppPhase::Off) && cached_size.is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.label(text_regular(
+                                        "Model unloaded (RAM/VRAM free)",
+                                        12.0,
+                                        theme.text_muted,
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if primary_button(
+                                                ui,
+                                                &theme,
+                                                "Turn On",
+                                                true,
+                                                egui::vec2(82.0, 26.0),
+                                                12.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.trigger_turn_on();
+                                            }
+                                        },
+                                    );
+                                });
+                                hairline_divider(ui, &theme);
+                            } else if is_standby {
+                                ui.horizontal(|ui| {
+                                    ui.label(text_semibold(
+                                        "Standby · RAM/VRAM free",
+                                        12.0,
+                                        theme.dot_busy,
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(text_regular(
+                                                        "Turn Off",
+                                                        11.5,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_subtle,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(60.0, 24.0)),
+                                                )
+                                                .on_hover_text("Turn off completely and disable hotkeys")
+                                                .clicked()
+                                            {
+                                                let _ = self.ctrl_tx.send(CtrlCmd::TurnOff);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(text_semibold(
+                                                        "Load Now",
+                                                        11.5,
+                                                        theme.text_primary,
+                                                    ))
+                                                    .fill(theme.btn_sec_bg)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_med,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(76.0, 24.0)),
+                                                )
+                                                .on_hover_text("Load model into memory now")
+                                                .clicked()
+                                            {
+                                                self.trigger_turn_on();
+                                            }
+                                        },
+                                    );
+                                });
+                                hairline_divider(ui, &theme);
+                            }
+
                             let is_fixing = matches!(phase, AppPhase::Fixing { .. });
                             let hl_resp = inline_switch_row(
                                 ui,
@@ -4252,6 +5415,13 @@ impl eframe::App for KeyboardLlmApp {
                                 self.shared_highlighted_only
                                     .store(self.config.fix_highlighted_only, Ordering::Relaxed);
                                 self.save_current_config();
+                                if let Some(sh) = self.shell.as_ref() {
+                                    sh.sync_toggles(
+                                        self.config.fix_highlighted_only,
+                                        self.config.fix_wrong_words,
+                                        model_supports_wrong_words,
+                                    );
+                                }
                                 if self.config.show_notifications {
                                     if let Some(sh) = self.shell.as_ref() {
                                         notify_highlight_mode(
@@ -4284,6 +5454,13 @@ impl eframe::App for KeyboardLlmApp {
                                 self.shared_fix_wrong_words
                                     .store(self.config.fix_wrong_words, Ordering::Relaxed);
                                 self.save_current_config();
+                                if let Some(sh) = self.shell.as_ref() {
+                                    sh.sync_toggles(
+                                        self.config.fix_highlighted_only,
+                                        self.config.fix_wrong_words,
+                                        model_supports_wrong_words,
+                                    );
+                                }
                             }
 
                             if matches!(phase, AppPhase::Fixing { .. }) {
@@ -4305,8 +5482,9 @@ impl eframe::App for KeyboardLlmApp {
                             ui,
                             ctx,
                             &theme,
-                            last_fix.as_ref(),
+                            &fix_history,
                             is_on,
+                            is_standby,
                             cached_size.is_some(),
                         );
 
@@ -4409,5 +5587,42 @@ impl eframe::App for KeyboardLlmApp {
                 was_recording_hotkey,
             );
         }
+
+        if self.doc_state.pending_discard_action.is_some() {
+            self.render_unsaved_doc_modal(ctx, &theme);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_diff_inserts_arrow_between_word_replacement_but_not_whitespace() {
+        let theme = ThemeColors::dark();
+        let word_ops = vec![
+            DiffOp::Equal("Set ".to_string()),
+            DiffOp::Delete("teh".to_string()),
+            DiffOp::Insert("the".to_string()),
+            DiffOp::Equal(" printer".to_string()),
+        ];
+        let job = build_inline_diff_job(&word_ops, &theme);
+        assert!(job.text.contains("teh → the"));
+
+        let ws_ops = vec![
+            DiffOp::Equal("hello".to_string()),
+            DiffOp::Delete("  ".to_string()),
+            DiffOp::Insert(" ".to_string()),
+            DiffOp::Equal("world".to_string()),
+        ];
+        let ws_job = build_inline_diff_job(&ws_ops, &theme);
+        assert!(!ws_job.text.contains("→"));
+    }
+
+    #[test]
+    fn parse_ignore_words_input_splits_commas_and_newlines() {
+        let parsed = parse_ignore_words_input("ShadowFox, corpa\nLiddobot, ,  multi word \n");
+        assert_eq!(parsed, vec!["ShadowFox", "corpa", "Liddobot", "multi word"]);
     }
 }

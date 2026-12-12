@@ -36,20 +36,30 @@ use crate::llm::{LlmHandle, PromptMode, TokenLimitError, TokenLimitKind};
 const HOTKEY_FIX_ID: i32 = 1;
 const HOTKEY_TOGGLE_POWER_ID: i32 = 2;
 const HOTKEY_TOGGLE_HIGHLIGHT_ID: i32 = 3;
+const HOTKEY_REWRITE_ID: i32 = 4;
 
 const WM_APP_CMD: u32 = WM_APP + 1;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum HotkeyEvent {
-    FixingStarted,
+    FixingStarted {
+        source_window: isize,
+        is_rewrite: bool,
+    },
     FixSucceeded {
         elapsed_ms: u128,
         changed: bool,
         original: Option<String>,
         fixed: Option<String>,
         source_window: isize,
+        is_rewrite: bool,
     },
-    FixCopiedToClipboard { elapsed_ms: u128 },
+    FixCopiedToClipboard {
+        elapsed_ms: u128,
+        original: Option<String>,
+        fixed: Option<String>,
+        is_rewrite: bool,
+    },
     FixSkipped {
         elapsed_ms: u128,
         reason: &'static str,
@@ -65,6 +75,10 @@ pub enum HotkeyEvent {
     FixProtectedImages,
     FixNotice(String),
     FixError(String),
+    WakeRequested {
+        source_window: isize,
+        reply: Sender<Result<()>>,
+    },
     TogglePowerRequested,
     ToggleHighlightRequested,
 }
@@ -85,6 +99,10 @@ enum HotkeyCmd {
         binding: Option<HotkeyBinding>,
         reply: Sender<Result<()>>,
     },
+    SetRewrite {
+        binding: Option<HotkeyBinding>,
+        reply: Sender<Result<()>>,
+    },
     Quit,
 }
 
@@ -95,11 +113,14 @@ pub struct HotkeyController {
 }
 
 impl HotkeyController {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         llm: Arc<LlmHandle>,
         fix_highlighted_only: Arc<AtomicBool>,
         fix_wrong_words: Arc<AtomicBool>,
         model_supports_wrong_words: Arc<AtomicBool>,
+        model_supports_rewrite_clarity: Arc<AtomicBool>,
+        standby_mode: Arc<AtomicBool>,
         recording_hotkey: Arc<AtomicBool>,
         doc_review_busy: Arc<AtomicBool>,
         notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
@@ -116,6 +137,8 @@ impl HotkeyController {
                     fix_highlighted_only,
                     fix_wrong_words,
                     model_supports_wrong_words,
+                    model_supports_rewrite_clarity,
+                    standby_mode,
                     recording_hotkey,
                     doc_review_busy,
                     llm,
@@ -188,6 +211,21 @@ impl HotkeyController {
             .map_err(|_| anyhow!("Timed out updating Highlight mode hotkey"))?
     }
 
+    pub fn set_rewrite(&self, binding: Option<HotkeyBinding>) -> Result<()> {
+        if let Some(b) = binding {
+            if !b.is_valid() {
+                bail!("Invalid Rewrite clarity hotkey binding: {}", b.display_label());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cmd_tx
+            .send(HotkeyCmd::SetRewrite { binding, reply: tx })
+            .map_err(|_| anyhow!("Hotkey thread stopped"))?;
+        self.post_wake()?;
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| anyhow!("Timed out updating Rewrite clarity hotkey"))?
+    }
+
     pub fn disable(&self) {
         let (tx, rx) = mpsc::channel();
         if self.cmd_tx.send(HotkeyCmd::Disable { reply: tx }).is_ok() && self.post_wake().is_ok() {
@@ -252,6 +290,7 @@ unsafe fn update_aux_hotkey(id: i32, name: &str, binding: Option<HotkeyBinding>)
 unsafe fn drain_hotkey_commands(
     cmd_rx: &mpsc::Receiver<HotkeyCmd>,
     active_binding: &mut HotkeyBinding,
+    active_rewrite_binding: &mut Option<HotkeyBinding>,
 ) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
@@ -271,6 +310,7 @@ unsafe fn drain_hotkey_commands(
             }
             HotkeyCmd::Disable { reply } => {
                 let _ = UnregisterHotKey(None, HOTKEY_FIX_ID);
+                let _ = UnregisterHotKey(None, HOTKEY_REWRITE_ID);
                 let _ = reply.send(());
             }
             HotkeyCmd::SetTogglePower { binding, reply } => {
@@ -281,10 +321,18 @@ unsafe fn drain_hotkey_commands(
                 let res = update_aux_hotkey(HOTKEY_TOGGLE_HIGHLIGHT_ID, "Highlight mode", binding);
                 let _ = reply.send(res);
             }
+            HotkeyCmd::SetRewrite { binding, reply } => {
+                let res = update_aux_hotkey(HOTKEY_REWRITE_ID, "Rewrite clarity", binding);
+                if res.is_ok() {
+                    *active_rewrite_binding = binding;
+                }
+                let _ = reply.send(res);
+            }
             HotkeyCmd::Quit => {
                 let _ = UnregisterHotKey(None, HOTKEY_FIX_ID);
                 let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_POWER_ID);
                 let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_HIGHLIGHT_ID);
+                let _ = UnregisterHotKey(None, HOTKEY_REWRITE_ID);
                 return true;
             }
         }
@@ -299,6 +347,8 @@ fn hotkey_thread(
     fix_highlighted_only: Arc<AtomicBool>,
     fix_wrong_words: Arc<AtomicBool>,
     model_supports_wrong_words: Arc<AtomicBool>,
+    model_supports_rewrite_clarity: Arc<AtomicBool>,
+    standby_mode: Arc<AtomicBool>,
     recording_hotkey: Arc<AtomicBool>,
     doc_review_busy: Arc<AtomicBool>,
     llm: Arc<LlmHandle>,
@@ -312,7 +362,8 @@ fn hotkey_thread(
         let _ = tid_tx.send(tid);
 
         let mut active_binding = HotkeyBinding::default();
-        if drain_hotkey_commands(&cmd_rx, &mut active_binding) {
+        let mut active_rewrite_binding: Option<HotkeyBinding> = None;
+        if drain_hotkey_commands(&cmd_rx, &mut active_binding, &mut active_rewrite_binding) {
             return;
         }
 
@@ -328,7 +379,11 @@ fn hotkey_thread(
             }
             match msg.message {
                 WM_APP_CMD => {
-                    if drain_hotkey_commands(&cmd_rx, &mut active_binding) {
+                    if drain_hotkey_commands(
+                        &cmd_rx,
+                        &mut active_binding,
+                        &mut active_rewrite_binding,
+                    ) {
                         break;
                     }
                 }
@@ -339,10 +394,20 @@ fn hotkey_thread(
                     let id = msg.wParam.0 as i32;
                     let now = Instant::now();
                     match id {
-                        HOTKEY_FIX_ID => {
+                        HOTKEY_FIX_ID | HOTKEY_REWRITE_ID => {
                             if doc_review_busy.load(Ordering::Relaxed) {
                                 notify(HotkeyEvent::FixNotice(
                                     "Paused while Review Docs is running".to_string(),
+                                ));
+                                continue;
+                            }
+                            let is_rewrite = id == HOTKEY_REWRITE_ID;
+                            if is_rewrite
+                                && !model_supports_rewrite_clarity.load(Ordering::Relaxed)
+                            {
+                                notify(HotkeyEvent::FixNotice(
+                                    "Rewrite Clarity requires GPU (4B), CPU Strong (2B), or a custom model"
+                                        .to_string(),
                                 ));
                                 continue;
                             }
@@ -360,9 +425,15 @@ fn hotkey_thread(
                             last_fix_trigger = Some(now);
 
                             let guard = InProgressGuard(Arc::clone(&in_progress));
-                            let binding = active_binding;
+                            let binding = if is_rewrite {
+                                active_rewrite_binding.unwrap_or(active_binding)
+                            } else {
+                                active_binding
+                            };
                             let highlighted_only = fix_highlighted_only.load(Ordering::Relaxed);
-                            let prompt_mode = if fix_wrong_words.load(Ordering::Relaxed)
+                            let prompt_mode = if is_rewrite {
+                                PromptMode::RewriteClarity
+                            } else if fix_wrong_words.load(Ordering::Relaxed)
                                 && model_supports_wrong_words.load(Ordering::Relaxed)
                             {
                                 PromptMode::GrammarAndWrongWords
@@ -371,6 +442,7 @@ fn hotkey_thread(
                             };
                             let llm_clone = Arc::clone(&llm);
                             let notify_clone = Arc::clone(&notify);
+                            let standby_clone = Arc::clone(&standby_mode);
                             if thread::Builder::new()
                                 .name("hotkey-fix".to_string())
                                 .spawn(move || {
@@ -380,6 +452,7 @@ fn hotkey_thread(
                                         highlighted_only,
                                         prompt_mode,
                                         llm_clone,
+                                        standby_clone,
                                         notify_clone,
                                     );
                                 })
@@ -888,10 +961,12 @@ fn run_fix_pipeline(
     fix_highlighted_only: bool,
     prompt_mode: PromptMode,
     llm: Arc<LlmHandle>,
+    standby_mode: Arc<AtomicBool>,
     notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
 ) {
     wait_for_hotkey_release(binding);
 
+    let is_rewrite = prompt_mode == PromptMode::RewriteClarity;
     let fg_before = unsafe { GetForegroundWindow() };
     let prev_clipboard = snapshot_clipboard();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
@@ -955,7 +1030,41 @@ fn run_fix_pipeline(
         return;
     }
 
-    notify(HotkeyEvent::FixingStarted);
+    if standby_mode.load(Ordering::SeqCst) {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        notify(HotkeyEvent::WakeRequested {
+            source_window: fg_before.0 as isize,
+            reply: wake_tx,
+        });
+        match wake_rx.recv_timeout(Duration::from_secs(45)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                dismiss_selection_and_restore(
+                    is_same_foreground(fg_before),
+                    fix_highlighted_only,
+                    prev_clipboard.as_ref(),
+                );
+                notify(HotkeyEvent::FixError(e.to_string()));
+                return;
+            }
+            Err(_) => {
+                dismiss_selection_and_restore(
+                    is_same_foreground(fg_before),
+                    fix_highlighted_only,
+                    prev_clipboard.as_ref(),
+                );
+                notify(HotkeyEvent::FixError(
+                    "Timed out waking model from standby".to_string(),
+                ));
+                return;
+            }
+        }
+    }
+
+    notify(HotkeyEvent::FixingStarted {
+        source_window: fg_before.0 as isize,
+        is_rewrite,
+    });
 
     match llm.fix_text_with_options(captured.clone(), prompt_mode, false, None) {
         Ok((fixed, elapsed_ms)) => {
@@ -973,6 +1082,7 @@ fn run_fix_pipeline(
                     original: None,
                     fixed: None,
                     source_window: if same_window { fg_before.0 as isize } else { 0 },
+                    is_rewrite,
                 });
                 return;
             }
@@ -1002,7 +1112,12 @@ fn run_fix_pipeline(
             }
 
             if !same_window {
-                notify(HotkeyEvent::FixCopiedToClipboard { elapsed_ms });
+                notify(HotkeyEvent::FixCopiedToClipboard {
+                    elapsed_ms,
+                    original: Some(captured),
+                    fixed: Some(fixed),
+                    is_rewrite,
+                });
                 return;
             }
 
@@ -1016,6 +1131,7 @@ fn run_fix_pipeline(
                 original: Some(captured),
                 fixed: Some(fixed),
                 source_window: fg_before.0 as isize,
+                is_rewrite,
             });
 
             if let Some(prev) = &prev_clipboard {

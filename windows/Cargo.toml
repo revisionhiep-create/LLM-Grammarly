@@ -1,6 +1,6 @@
 [package]
 name = "keyboard-llm"
-version = "1.5.4"
+version = "1.6.0"
 edition = "2021"
 build = "build.rs"
 
@@ -26,6 +26,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
