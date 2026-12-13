@@ -63,7 +63,6 @@ const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 const MENU_ID_SHOW: usize = 1;
 const MENU_ID_TOGGLE: usize = 2;
 const MENU_ID_TURN_OFF: usize = 3;
-const MENU_ID_HIGHLIGHT: usize = 4;
 const MENU_ID_WRONG_WORDS: usize = 5;
 const MENU_ID_SETTINGS: usize = 6;
 const MENU_ID_QUIT: usize = 7;
@@ -72,7 +71,6 @@ const MENU_ID_QUIT: usize = 7;
 pub enum ShellCommand {
     ToggleOnOff,
     TurnOff,
-    ToggleHighlightMode,
     ToggleWrongWords,
     OpenSettings,
     ShowWindow,
@@ -147,7 +145,6 @@ struct ThumbState {
     is_on: bool,
     is_busy: bool,
     is_standby: Arc<std::sync::atomic::AtomicBool>,
-    highlighted_only: Arc<std::sync::atomic::AtomicBool>,
     fix_wrong_words: Arc<std::sync::atomic::AtomicBool>,
     wrong_words_supported: Arc<std::sync::atomic::AtomicBool>,
     hotkey_label: Arc<Mutex<String>>,
@@ -370,7 +367,6 @@ unsafe fn show_tray_context_menu(
     is_on: bool,
     is_busy: bool,
     is_standby: bool,
-    highlighted_only: bool,
     fix_wrong_words: bool,
     wrong_words_supported: bool,
     on_cmd: &Arc<dyn Fn(ShellCommand) + Send + Sync>,
@@ -421,16 +417,6 @@ unsafe fn show_tray_context_menu(
     }
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-    let hl_w = wide_null("Fix highlighted text only");
-    let hl_flags = MF_STRING
-        | MF_ENABLED
-        | if highlighted_only {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-    let _ = AppendMenuW(hmenu, hl_flags, MENU_ID_HIGHLIGHT, PCWSTR(hl_w.as_ptr()));
 
     let ww_w = wide_null("Fix wrong words (context)");
     let mut ww_flags = MF_STRING
@@ -484,7 +470,6 @@ unsafe fn show_tray_context_menu(
         MENU_ID_SHOW => on_cmd(ShellCommand::ShowWindow),
         MENU_ID_TOGGLE => on_cmd(ShellCommand::ToggleOnOff),
         MENU_ID_TURN_OFF => on_cmd(ShellCommand::TurnOff),
-        MENU_ID_HIGHLIGHT => on_cmd(ShellCommand::ToggleHighlightMode),
         MENU_ID_WRONG_WORDS => on_cmd(ShellCommand::ToggleWrongWords),
         MENU_ID_SETTINGS => on_cmd(ShellCommand::OpenSettings),
         MENU_ID_QUIT => on_cmd(ShellCommand::Quit),
@@ -643,7 +628,6 @@ unsafe fn subclass_proc_inner(
                     is_on,
                     is_busy,
                     is_standby,
-                    highlighted_only,
                     fix_wrong_words,
                     wrong_words_supported,
                     on_cmd,
@@ -653,9 +637,6 @@ unsafe fn subclass_proc_inner(
                         state.is_on,
                         state.is_busy,
                         state.is_standby.load(std::sync::atomic::Ordering::Relaxed),
-                        state
-                            .highlighted_only
-                            .load(std::sync::atomic::Ordering::Relaxed),
                         state
                             .fix_wrong_words
                             .load(std::sync::atomic::Ordering::Relaxed),
@@ -670,7 +651,6 @@ unsafe fn subclass_proc_inner(
                     is_on,
                     is_busy,
                     is_standby,
-                    highlighted_only,
                     fix_wrong_words,
                     wrong_words_supported,
                     &on_cmd,
@@ -749,7 +729,6 @@ pub struct ShellBridge {
     progress: Arc<Mutex<TaskbarProgress>>,
     pending_notification: Arc<Mutex<VecDeque<TrayNotification>>>,
     is_standby: Arc<std::sync::atomic::AtomicBool>,
-    highlighted_only: Arc<std::sync::atomic::AtomicBool>,
     fix_wrong_words: Arc<std::sync::atomic::AtomicBool>,
     wrong_words_supported: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -764,7 +743,6 @@ impl ShellBridge {
         let progress = Arc::new(Mutex::new(TaskbarProgress::None));
         let pending_notification = Arc::new(Mutex::new(VecDeque::new()));
         let is_standby = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let highlighted_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fix_wrong_words = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let wrong_words_supported = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let hwnd = HWND(hwnd_raw as *mut _);
@@ -795,7 +773,6 @@ impl ShellBridge {
                 is_on: false,
                 is_busy: false,
                 is_standby: Arc::clone(&is_standby),
-                highlighted_only: Arc::clone(&highlighted_only),
                 fix_wrong_words: Arc::clone(&fix_wrong_words),
                 wrong_words_supported: Arc::clone(&wrong_words_supported),
                 hotkey_label: Arc::clone(&hotkey_label),
@@ -818,7 +795,6 @@ impl ShellBridge {
             progress,
             pending_notification,
             is_standby,
-            highlighted_only,
             fix_wrong_words,
             wrong_words_supported,
         })
@@ -829,14 +805,7 @@ impl ShellBridge {
             .store(standby, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub fn sync_toggles(
-        &self,
-        highlighted_only: bool,
-        fix_wrong_words: bool,
-        wrong_words_supported: bool,
-    ) {
-        self.highlighted_only
-            .store(highlighted_only, std::sync::atomic::Ordering::Relaxed);
+    pub fn sync_toggles(&self, fix_wrong_words: bool, wrong_words_supported: bool) {
         self.fix_wrong_words
             .store(fix_wrong_words, std::sync::atomic::Ordering::Relaxed);
         self.wrong_words_supported

@@ -24,11 +24,7 @@ extern "C" {
         tip_utf8: *const c_char,
         toggle_label_utf8: *const c_char,
     );
-    fn macos_shell_sync_toggles(
-        highlighted_only: bool,
-        fix_wrong_words: bool,
-        wrong_words_supported: bool,
-    );
+    fn macos_shell_sync_toggles(fix_wrong_words: bool, wrong_words_supported: bool);
     fn macos_shell_set_dock_badge(badge_utf8_or_null: *const c_char);
     fn macos_shell_show_window();
     fn macos_shell_hide_window();
@@ -57,7 +53,6 @@ extern "C" {
 pub enum ShellCommand {
     ToggleOnOff,
     TurnOff,
-    ToggleHighlightMode,
     ToggleWrongWords,
     OpenSettings,
     ShowWindow,
@@ -105,7 +100,6 @@ extern "C" fn on_shell_cmd(cmd_id: u32, user_data: *mut c_void) {
         1 => ShellCommand::ShowWindow,
         2 => ShellCommand::Quit,
         3 => ShellCommand::TurnOff,
-        4 => ShellCommand::ToggleHighlightMode,
         5 => ShellCommand::ToggleWrongWords,
         6 => ShellCommand::OpenSettings,
         _ => return,
@@ -181,16 +175,11 @@ impl ShellBridge {
         self.is_standby.store(standby, Ordering::Relaxed);
     }
 
-    pub fn sync_toggles(
-        &self,
-        highlighted_only: bool,
-        fix_wrong_words: bool,
-        wrong_words_supported: bool,
-    ) {
-        let bits = pack_toggle_bits(highlighted_only, fix_wrong_words, wrong_words_supported);
+    pub fn sync_toggles(&self, fix_wrong_words: bool, wrong_words_supported: bool) {
+        let bits = pack_toggle_bits(fix_wrong_words, wrong_words_supported);
         if self.last_toggles_bits.swap(bits, Ordering::Relaxed) != bits {
             unsafe {
-                macos_shell_sync_toggles(highlighted_only, fix_wrong_words, wrong_words_supported);
+                macos_shell_sync_toggles(fix_wrong_words, wrong_words_supported);
             }
         }
     }
@@ -466,14 +455,8 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pack_toggle_bits(
-    highlighted_only: bool,
-    fix_wrong_words: bool,
-    wrong_words_supported: bool,
-) -> u8 {
-    (highlighted_only as u8)
-        | ((fix_wrong_words as u8) << 1)
-        | ((wrong_words_supported as u8) << 2)
+fn pack_toggle_bits(fix_wrong_words: bool, wrong_words_supported: bool) -> u8 {
+    (fix_wrong_words as u8) | ((wrong_words_supported as u8) << 1)
 }
 
 #[cfg(test)]
@@ -516,13 +499,11 @@ mod tests {
     #[test]
     fn pack_toggle_bits_distinguishes_all_combinations() {
         let mut seen = std::collections::HashSet::new();
-        for hl in [false, true] {
-            for ww in [false, true] {
-                for sup in [false, true] {
-                    assert!(seen.insert(pack_toggle_bits(hl, ww, sup)));
-                }
+        for ww in [false, true] {
+            for sup in [false, true] {
+                assert!(seen.insert(pack_toggle_bits(ww, sup)));
             }
         }
-        assert_eq!(seen.len(), 8);
+        assert_eq!(seen.len(), 4);
     }
 }

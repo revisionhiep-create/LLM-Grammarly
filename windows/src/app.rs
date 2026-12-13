@@ -22,7 +22,7 @@ use crate::config::{
     IgnoreWordEntry, WindowState, DIFF_POPUP_DISMISS_OPTIONS, IDLE_UNLOAD_OPTIONS, MODEL_PRESETS,
 };
 use crate::controller::{
-    controller_loop, notify_highlight_mode, AppPhase, CtrlCmd, LastFixDiff, SharedState,
+    controller_loop, AppPhase, CtrlCmd, LastFixDiff, SharedState,
 };
 use crate::doc_review::{
     extract_ignorable_original_words, save_document, save_document_as, spawn_review_worker,
@@ -208,7 +208,6 @@ impl DocReviewUiState {
 enum HotkeyTarget {
     Fix,
     TogglePower,
-    ToggleHighlight,
     Rewrite,
 }
 
@@ -390,7 +389,6 @@ pub struct KeyboardLlmApp {
     shared_dir: Arc<Mutex<PathBuf>>,
     shared_compute_mode: Arc<Mutex<ComputeMode>>,
     shared_hotkey: Arc<Mutex<HotkeyBinding>>,
-    shared_highlighted_only: Arc<AtomicBool>,
     shared_fix_wrong_words: Arc<AtomicBool>,
     shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_model_supports_rewrite_clarity: Arc<AtomicBool>,
@@ -448,7 +446,6 @@ impl KeyboardLlmApp {
         let shared_dir = Arc::new(Mutex::new(effective_dir));
         let shared_compute_mode = Arc::new(Mutex::new(config.compute_mode));
         let shared_hotkey = Arc::new(Mutex::new(config.hotkey));
-        let shared_highlighted_only = Arc::new(AtomicBool::new(config.fix_highlighted_only));
         let shared_fix_wrong_words = Arc::new(AtomicBool::new(config.fix_wrong_words));
         let norm_initial_url = normalize_model_url(&config.model_url).ok();
         let initial_supports_wrong = supports_wrong_word_fix(norm_initial_url.as_deref());
@@ -519,7 +516,6 @@ impl KeyboardLlmApp {
                     let msg = match cmd {
                         ShellCommand::ToggleOnOff => CtrlCmd::ToggleOnOff,
                         ShellCommand::TurnOff => CtrlCmd::TurnOff,
-                        ShellCommand::ToggleHighlightMode => CtrlCmd::ToggleHighlightMode,
                         ShellCommand::ToggleWrongWords => CtrlCmd::ToggleWrongWords,
                         ShellCommand::OpenSettings => CtrlCmd::OpenSettings,
                         ShellCommand::ShowWindow => CtrlCmd::ShowWindow,
@@ -541,7 +537,6 @@ impl KeyboardLlmApp {
         let ctx_hk = cc.egui_ctx.clone();
         let hotkey = HotkeyController::spawn(
             Arc::clone(&llm),
-            Arc::clone(&shared_highlighted_only),
             Arc::clone(&shared_fix_wrong_words),
             Arc::clone(&shared_model_supports_wrong_words),
             Arc::clone(&shared_model_supports_rewrite_clarity),
@@ -560,7 +555,6 @@ impl KeyboardLlmApp {
         let dir_ctrl = Arc::clone(&shared_dir);
         let compute_ctrl = Arc::clone(&shared_compute_mode);
         let hk_ctrl = Arc::clone(&shared_hotkey);
-        let hl_ctrl = Arc::clone(&shared_highlighted_only);
         let ww_ctrl = Arc::clone(&shared_fix_wrong_words);
         let model_wrong_ctrl = Arc::clone(&shared_model_supports_wrong_words);
         let model_rewrite_ctrl = Arc::clone(&shared_model_supports_rewrite_clarity);
@@ -573,7 +567,6 @@ impl KeyboardLlmApp {
         let doc_busy_ctrl = Arc::clone(&doc_review_busy);
         let llm_ctrl = Arc::clone(&llm);
         let init_power_hk = config.toggle_power_hotkey;
-        let init_hl_hk = config.toggle_highlight_hotkey;
         let init_rw_hk = config.rewrite_hotkey;
         let tx_ctrl = ctrl_tx.clone();
         let shell_ctrl = shell.clone();
@@ -591,9 +584,7 @@ impl KeyboardLlmApp {
                     compute_ctrl,
                     hk_ctrl,
                     init_power_hk,
-                    init_hl_hk,
                     init_rw_hk,
-                    hl_ctrl,
                     ww_ctrl,
                     model_wrong_ctrl,
                     model_rewrite_ctrl,
@@ -635,7 +626,6 @@ impl KeyboardLlmApp {
             shared_dir,
             shared_compute_mode,
             shared_hotkey,
-            shared_highlighted_only,
             shared_fix_wrong_words,
             shared_model_supports_wrong_words,
             shared_model_supports_rewrite_clarity,
@@ -957,17 +947,12 @@ impl KeyboardLlmApp {
         target: HotkeyTarget,
         candidate: HotkeyBinding,
     ) -> Option<&'static str> {
-        let existing: [(HotkeyTarget, &'static str, Option<HotkeyBinding>); 4] = [
+        let existing: [(HotkeyTarget, &'static str, Option<HotkeyBinding>); 3] = [
             (HotkeyTarget::Fix, "Fix", Some(self.config.hotkey)),
             (
                 HotkeyTarget::TogglePower,
                 "On / Off",
                 self.config.toggle_power_hotkey,
-            ),
-            (
-                HotkeyTarget::ToggleHighlight,
-                "Highlight mode",
-                self.config.toggle_highlight_hotkey,
             ),
             (
                 HotkeyTarget::Rewrite,
@@ -1042,13 +1027,6 @@ impl KeyboardLlmApp {
                                 .ctrl_tx
                                 .send(CtrlCmd::UpdateTogglePowerHotkey(Some(candidate)));
                         }
-                        HotkeyTarget::ToggleHighlight => {
-                            self.config.toggle_highlight_hotkey = Some(candidate);
-                            self.save_current_config();
-                            let _ = self
-                                .ctrl_tx
-                                .send(CtrlCmd::UpdateToggleHighlightHotkey(Some(candidate)));
-                        }
                         HotkeyTarget::Rewrite => {
                             self.config.rewrite_hotkey = Some(candidate);
                             self.save_current_config();
@@ -1064,18 +1042,12 @@ impl KeyboardLlmApp {
     }
 
     fn persist_pending_on_exit(&mut self) {
-        let latest_hl = self.shared_highlighted_only.load(Ordering::Relaxed);
-        let hl_changed = self.config.fix_highlighted_only != latest_hl;
-        if hl_changed {
-            self.config.fix_highlighted_only = latest_hl;
-        }
         let latest_ww = self.shared_fix_wrong_words.load(Ordering::Relaxed);
         let ww_changed = self.config.fix_wrong_words != latest_ww;
         if ww_changed {
             self.config.fix_wrong_words = latest_ww;
         }
-        if hl_changed
-            || ww_changed
+        if ww_changed
             || self.config_dirty_since.is_some()
             || self.config.window != self.last_saved_window
         {
@@ -3866,7 +3838,7 @@ impl KeyboardLlmApp {
                     text_regular("Notifications", 12.5, theme.text_primary),
                 )
                 .on_hover_text(
-                    "Show silent Windows notifications when On/Off or Highlight mode changes",
+                    "Show silent Windows notifications when On/Off changes",
                 )
                 .changed()
             {
@@ -4165,11 +4137,7 @@ impl KeyboardLlmApp {
                 phase,
                 AppPhase::Loading | AppPhase::Fixing { .. } | AppPhase::Unloading
             );
-            let fix_desc = if self.config.fix_highlighted_only {
-                "Fix highlighted text"
-            } else {
-                "Select all & fix"
-            };
+            let fix_desc = "Fix selection or all";
             match render_hotkey_row(
                 ui,
                 theme,
@@ -4220,29 +4188,6 @@ impl KeyboardLlmApp {
                     self.config.toggle_power_hotkey = None;
                     self.save_current_config();
                     let _ = self.ctrl_tx.send(CtrlCmd::UpdateTogglePowerHotkey(None));
-                }
-                HotkeyRowAction::None => {}
-            }
-
-            match render_hotkey_row(
-                ui,
-                theme,
-                self.config.toggle_highlight_hotkey.map(|b| b.display_label()),
-                "Highlight mode",
-                self.recording_hotkey == Some(HotkeyTarget::ToggleHighlight),
-                false,
-                self.config.toggle_highlight_hotkey.map(|_| "Clear"),
-                "Set Hotkey",
-            ) {
-                HotkeyRowAction::ToggleRecord => {
-                    self.toggle_recording(HotkeyTarget::ToggleHighlight)
-                }
-                HotkeyRowAction::Secondary => {
-                    self.config.toggle_highlight_hotkey = None;
-                    self.save_current_config();
-                    let _ = self
-                        .ctrl_tx
-                        .send(CtrlCmd::UpdateToggleHighlightHotkey(None));
                 }
                 HotkeyRowAction::None => {}
             }
@@ -5231,9 +5176,7 @@ impl eframe::App for KeyboardLlmApp {
             picked_folder,
             hotkey_revert,
             toggle_power_hotkey_revert,
-            toggle_highlight_hotkey_revert,
             rewrite_hotkey_revert,
-            highlight_sync,
             wrong_words_sync,
             fix_history,
             fix_history_version,
@@ -5250,9 +5193,7 @@ impl eframe::App for KeyboardLlmApp {
                 s.picked_folder.take(),
                 s.hotkey_revert.take(),
                 s.toggle_power_hotkey_revert.take(),
-                s.toggle_highlight_hotkey_revert.take(),
                 s.rewrite_hotkey_revert.take(),
-                s.highlight_sync.take(),
                 s.wrong_words_sync.take(),
                 s.fix_history.clone(),
                 s.fix_history_version,
@@ -5285,19 +5226,9 @@ impl eframe::App for KeyboardLlmApp {
             self.config.toggle_power_hotkey = prev_power_hk;
             config_dirty = true;
         }
-        if let Some(prev_hl_hk) = toggle_highlight_hotkey_revert {
-            self.config.toggle_highlight_hotkey = prev_hl_hk;
-            config_dirty = true;
-        }
         if let Some(prev_rw_hk) = rewrite_hotkey_revert {
             self.config.rewrite_hotkey = prev_rw_hk;
             config_dirty = true;
-        }
-        if let Some(hl) = highlight_sync {
-            if self.config.fix_highlighted_only != hl {
-                self.config.fix_highlighted_only = hl;
-                config_dirty = true;
-            }
         }
         if let Some(ww) = wrong_words_sync {
             if self.config.fix_wrong_words != ww {
@@ -5354,11 +5285,7 @@ impl eframe::App for KeyboardLlmApp {
         self.shared_model_supports_rewrite_clarity
             .store(model_supports_rewrite_clarity, Ordering::Relaxed);
         if let Some(sh) = self.shell.as_ref() {
-            sh.sync_toggles(
-                self.config.fix_highlighted_only,
-                self.config.fix_wrong_words,
-                model_supports_wrong_words,
-            );
+            sh.sync_toggles(self.config.fix_wrong_words, model_supports_wrong_words);
         }
 
         if self.config.dark_mode != self.applied_dark_mode {
@@ -5832,42 +5759,6 @@ impl eframe::App for KeyboardLlmApp {
                             }
 
                             let is_fixing = matches!(phase, AppPhase::Fixing { .. });
-                            let hl_resp = inline_switch_row(
-                                ui,
-                                &theme,
-                                egui::Id::new("fix_highlighted_only_switch"),
-                                "Fix highlighted text only",
-                                self.config.fix_highlighted_only,
-                                !is_fixing,
-                            )
-                            .on_hover_text(
-                                "When on, skips Ctrl+A and only corrects text you have highlighted",
-                            );
-                            if hl_resp.clicked() {
-                                self.config.fix_highlighted_only =
-                                    !self.config.fix_highlighted_only;
-                                self.shared_highlighted_only
-                                    .store(self.config.fix_highlighted_only, Ordering::Relaxed);
-                                self.save_current_config();
-                                if let Some(sh) = self.shell.as_ref() {
-                                    sh.sync_toggles(
-                                        self.config.fix_highlighted_only,
-                                        self.config.fix_wrong_words,
-                                        model_supports_wrong_words,
-                                    );
-                                }
-                                if self.config.show_notifications {
-                                    if let Some(sh) = self.shell.as_ref() {
-                                        notify_highlight_mode(
-                                            sh,
-                                            self.config.fix_highlighted_only,
-                                            is_on,
-                                        );
-                                    }
-                                }
-                            }
-
-                            hairline_divider(ui, &theme);
 
                             let wrong_word_hover = if model_supports_wrong_words {
                                 "Uses sentence context to fix muscle-memory wrong words, homophones, and accidentally skipped missing words without rephrasing"
@@ -5890,7 +5781,6 @@ impl eframe::App for KeyboardLlmApp {
                                 self.save_current_config();
                                 if let Some(sh) = self.shell.as_ref() {
                                     sh.sync_toggles(
-                                        self.config.fix_highlighted_only,
                                         self.config.fix_wrong_words,
                                         model_supports_wrong_words,
                                     );

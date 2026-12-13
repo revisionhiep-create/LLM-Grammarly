@@ -1,8 +1,12 @@
 [package]
 name = "keyboard-llm"
-version = "1.6.1"
+version = "1.6.2"
 edition = "2021"
 build = "build.rs"
+
+[[bin]]
+name = "LLM-Grammarly"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

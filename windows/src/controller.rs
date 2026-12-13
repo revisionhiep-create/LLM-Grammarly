@@ -89,9 +89,7 @@ pub struct SharedState {
     pub picked_folder: Option<PathBuf>,
     pub hotkey_revert: Option<HotkeyBinding>,
     pub toggle_power_hotkey_revert: Option<Option<HotkeyBinding>>,
-    pub toggle_highlight_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub rewrite_hotkey_revert: Option<Option<HotkeyBinding>>,
-    pub highlight_sync: Option<bool>,
     pub wrong_words_sync: Option<bool>,
     pub fix_history: VecDeque<LastFixDiff>,
     pub fix_history_version: u64,
@@ -128,9 +126,7 @@ impl Default for SharedState {
             picked_folder: None,
             hotkey_revert: None,
             toggle_power_hotkey_revert: None,
-            toggle_highlight_hotkey_revert: None,
             rewrite_hotkey_revert: None,
-            highlight_sync: None,
             wrong_words_sync: None,
             fix_history: VecDeque::new(),
             fix_history_version: 0,
@@ -148,10 +144,8 @@ pub enum CtrlCmd {
     CancelDownload,
     UpdateHotkey(HotkeyBinding),
     UpdateTogglePowerHotkey(Option<HotkeyBinding>),
-    UpdateToggleHighlightHotkey(Option<HotkeyBinding>),
     UpdateRewriteHotkey(Option<HotkeyBinding>),
     UpdateIdleUnload(u32),
-    ToggleHighlightMode,
     ToggleWrongWords,
     OpenSettings,
     ShowWindow,
@@ -177,19 +171,6 @@ pub enum CtrlCmd {
     ShutdownController,
 }
 
-pub fn notify_highlight_mode(shell: &ShellBridge, highlighted_only: bool, app_is_on: bool) {
-    let (title, body) = match (highlighted_only, app_is_on) {
-        (true, true) => ("Highlight Mode — On", "Only highlighted text will be fixed"),
-        (true, false) => (
-            "Highlight Mode — On",
-            "Only highlighted text will be fixed · App is off",
-        ),
-        (false, true) => ("Highlight Mode — Off", "Select all & fix mode"),
-        (false, false) => ("Highlight Mode — Off", "Select all & fix mode · App is off"),
-    };
-    shell.notify(title, body, highlighted_only);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn should_disarm_hotkeys_for_download(phase: &AppPhase) -> bool {
     phase.is_armed()
@@ -204,9 +185,7 @@ pub fn controller_loop(
     shared_compute_mode: Arc<Mutex<ComputeMode>>,
     shared_hotkey: Arc<Mutex<HotkeyBinding>>,
     initial_power_hotkey: Option<HotkeyBinding>,
-    initial_highlight_hotkey: Option<HotkeyBinding>,
     initial_rewrite_hotkey: Option<HotkeyBinding>,
-    shared_highlighted_only: Arc<AtomicBool>,
     shared_fix_wrong_words: Arc<AtomicBool>,
     shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_model_supports_rewrite_clarity: Arc<AtomicBool>,
@@ -239,19 +218,9 @@ pub fn controller_loop(
             s.error = Some(e.to_string());
         }
     }
-    let mut registered_highlight_hotkey = initial_highlight_hotkey;
-    if let Some(hk) = initial_highlight_hotkey {
-        if let Err(e) = hotkey.set_toggle_highlight(Some(hk)) {
-            registered_highlight_hotkey = None;
-            let mut s = state.lock().unwrap();
-            s.toggle_highlight_hotkey_revert = Some(None);
-            s.error = Some(e.to_string());
-        }
-    }
 
     if let Some(sh) = shell.as_ref() {
         sh.sync_toggles(
-            shared_highlighted_only.load(Ordering::Relaxed),
             shared_fix_wrong_words.load(Ordering::Relaxed),
             shared_model_supports_wrong_words.load(Ordering::Relaxed),
         );
@@ -711,22 +680,6 @@ pub fn controller_loop(
                     }
                 }
             }
-            CtrlCmd::UpdateToggleHighlightHotkey(next_binding) => {
-                match hotkey.set_toggle_highlight(next_binding) {
-                    Ok(()) => {
-                        registered_highlight_hotkey = next_binding;
-                        state.lock().unwrap().error = None;
-                        ctx.request_repaint();
-                    }
-                    Err(e) => {
-                        let _ = hotkey.set_toggle_highlight(registered_highlight_hotkey);
-                        let mut s = state.lock().unwrap();
-                        s.toggle_highlight_hotkey_revert = Some(registered_highlight_hotkey);
-                        s.error = Some(e.to_string());
-                        ctx.request_repaint();
-                    }
-                }
-            }
             CtrlCmd::UpdateRewriteHotkey(next_binding) => {
                 let is_armed = state.lock().unwrap().phase.is_armed();
                 if is_armed {
@@ -754,9 +707,6 @@ pub fn controller_loop(
                 shared_idle_unload_minutes.store(minutes, Ordering::Relaxed);
                 last_activity = Instant::now();
             }
-            CtrlCmd::ToggleHighlightMode => {
-                let _ = tx.send(CtrlCmd::Hotkey(HotkeyEvent::ToggleHighlightRequested));
-            }
             CtrlCmd::ToggleWrongWords => {
                 if !shared_model_supports_wrong_words.load(Ordering::Relaxed) {
                     continue;
@@ -764,11 +714,7 @@ pub fn controller_loop(
                 let next = !shared_fix_wrong_words.load(Ordering::Relaxed);
                 shared_fix_wrong_words.store(next, Ordering::Relaxed);
                 if let Some(sh) = shell.as_ref() {
-                    sh.sync_toggles(
-                        shared_highlighted_only.load(Ordering::Relaxed),
-                        next,
-                        true,
-                    );
+                    sh.sync_toggles(next, true);
                 }
                 {
                     let mut s = state.lock().unwrap();
@@ -938,7 +884,6 @@ pub fn controller_loop(
                                 .store(supports_rewrite, Ordering::Relaxed);
                             if let Some(sh) = shell.as_ref() {
                                 sh.sync_toggles(
-                                    shared_highlighted_only.load(Ordering::Relaxed),
                                     shared_fix_wrong_words.load(Ordering::Relaxed),
                                     supports_wrong,
                                 );
@@ -976,15 +921,12 @@ pub fn controller_loop(
                                 let _ = r.send(Ok(()));
                             } else if shared_show_notifications.load(Ordering::Relaxed) {
                                 if let Some(sh) = shell.as_ref() {
-                                    let hl = shared_highlighted_only.load(Ordering::Relaxed);
-                                    let mode = if hl {
-                                        "Highlighted text only"
-                                    } else {
-                                        "Select all & fix"
-                                    };
                                     sh.notify(
                                         "LLM Grammarly — On",
-                                        format!("Ready ({}) · {mode}", active_hk.display_label()),
+                                        format!(
+                                            "Ready ({}) · Highlight text or fix all",
+                                            active_hk.display_label()
+                                        ),
                                         true,
                                     );
                                 }
@@ -1437,7 +1379,7 @@ pub fn controller_loop(
                                 _ => "Model".to_string(),
                             };
                             s.notice = format!(
-                                "{backend_desc} · Protected image(s) — highlight text only to fix"
+                                "{backend_desc} · Protected image(s) — highlight only the text and press hotkey"
                             );
                             true
                         } else {
@@ -1451,7 +1393,7 @@ pub fn controller_loop(
                         if let Some(sh) = shell.as_ref() {
                             sh.notify(
                                 "LLM Grammarly — Protected Images",
-                                "Selection contains an image — skipped replace (highlight text only to fix)",
+                                "Selection includes an image — skipped replace. Highlight only the text around images and press your hotkey.",
                                 true,
                             );
                         }
@@ -1515,41 +1457,6 @@ pub fn controller_loop(
                 }
                 HotkeyEvent::TogglePowerRequested => {
                     let _ = tx.send(CtrlCmd::ToggleOnOff);
-                }
-                HotkeyEvent::ToggleHighlightRequested => {
-                    let next = !shared_highlighted_only.load(Ordering::Relaxed);
-                    shared_highlighted_only.store(next, Ordering::Relaxed);
-                    if let Some(sh) = shell.as_ref() {
-                        sh.sync_toggles(
-                            next,
-                            shared_fix_wrong_words.load(Ordering::Relaxed),
-                            shared_model_supports_wrong_words.load(Ordering::Relaxed),
-                        );
-                    }
-                    let is_on = {
-                        let mut s = state.lock().unwrap();
-                        s.highlight_sync = Some(next);
-                        let mode_msg = if next {
-                            "Highlight-only mode on"
-                        } else {
-                            "Highlight-only mode off"
-                        };
-                        s.notice = match &s.phase {
-                            AppPhase::On { backend_desc } | AppPhase::Fixing { backend_desc } => {
-                                format!("{backend_desc} · {mode_msg}")
-                            }
-                            AppPhase::Standby => format!("Standby · {mode_msg}"),
-                            AppPhase::Off => format!("{mode_msg} · Memory free"),
-                            _ => mode_msg.to_string(),
-                        };
-                        s.phase.is_on()
-                    };
-                    if shared_show_notifications.load(Ordering::Relaxed) {
-                        if let Some(sh) = shell.as_ref() {
-                            notify_highlight_mode(sh, next, is_on);
-                        }
-                    }
-                    ctx.request_repaint();
                 }
             },
             CtrlCmd::ShowWindow => {

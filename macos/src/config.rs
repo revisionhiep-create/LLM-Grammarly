@@ -296,10 +296,8 @@ pub struct AppConfig {
     pub model_dir: Option<String>,
     pub compute_mode: ComputeMode,
     pub hotkey: HotkeyBinding,
-    pub fix_highlighted_only: bool,
     pub fix_wrong_words: bool,
     pub toggle_power_hotkey: Option<HotkeyBinding>,
-    pub toggle_highlight_hotkey: Option<HotkeyBinding>,
     pub rewrite_hotkey: Option<HotkeyBinding>,
     pub minimize_to_tray_on_close: bool,
     pub start_minimized: bool,
@@ -325,10 +323,8 @@ impl Default for AppConfig {
             model_dir: None,
             compute_mode: ComputeMode::Auto,
             hotkey: HotkeyBinding::default(),
-            fix_highlighted_only: false,
             fix_wrong_words: false,
             toggle_power_hotkey: None,
-            toggle_highlight_hotkey: None,
             rewrite_hotkey: None,
             minimize_to_tray_on_close: false,
             start_minimized: false,
@@ -442,17 +438,8 @@ pub fn load_config() -> AppConfig {
             cfg.toggle_power_hotkey = None;
         }
     }
-    if let Some(hk) = cfg.toggle_highlight_hotkey {
-        if !hk.is_valid() || hk == cfg.hotkey || Some(hk) == cfg.toggle_power_hotkey {
-            cfg.toggle_highlight_hotkey = None;
-        }
-    }
     if let Some(hk) = cfg.rewrite_hotkey {
-        if !hk.is_valid()
-            || hk == cfg.hotkey
-            || Some(hk) == cfg.toggle_power_hotkey
-            || Some(hk) == cfg.toggle_highlight_hotkey
-        {
+        if !hk.is_valid() || hk == cfg.hotkey || Some(hk) == cfg.toggle_power_hotkey {
             cfg.rewrite_hotkey = None;
         }
     }
@@ -744,21 +731,15 @@ mod tests {
     }
 
     #[test]
-    fn highlight_mode_and_aux_hotkeys_defaults_and_roundtrip() {
+    fn aux_hotkeys_and_legacy_highlight_fields_compat() {
         let def = AppConfig::default();
-        assert!(!def.fix_highlighted_only);
         assert!(def.toggle_power_hotkey.is_none());
-        assert!(def.toggle_highlight_hotkey.is_none());
 
-        let legacy_json =
-            r#"{"model_url":"https://huggingface.co/a/b/resolve/main/m.gguf"}"#;
+        let legacy_json = r#"{"model_url":"https://huggingface.co/a/b/resolve/main/m.gguf","fix_highlighted_only":true,"toggle_highlight_hotkey":{"ctrl":true,"alt":false,"shift":true,"win":false,"vk":72}}"#;
         let decoded_legacy: AppConfig = serde_json::from_str(legacy_json).unwrap();
-        assert!(!decoded_legacy.fix_highlighted_only);
         assert!(decoded_legacy.toggle_power_hotkey.is_none());
-        assert!(decoded_legacy.toggle_highlight_hotkey.is_none());
 
         let cfg = AppConfig {
-            fix_highlighted_only: true,
             toggle_power_hotkey: Some(HotkeyBinding {
                 ctrl: true,
                 alt: true,
@@ -766,21 +747,12 @@ mod tests {
                 win: false,
                 vk: 0x50, // Ctrl + Alt + P
             }),
-            toggle_highlight_hotkey: Some(HotkeyBinding {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                win: false,
-                vk: 0x48, // Ctrl + Shift + H
-            }),
             ..Default::default()
         };
 
         let encoded = serde_json::to_string(&cfg).unwrap();
         let decoded: AppConfig = serde_json::from_str(&encoded).unwrap();
-        assert!(decoded.fix_highlighted_only);
         assert_eq!(decoded.toggle_power_hotkey, cfg.toggle_power_hotkey);
-        assert_eq!(decoded.toggle_highlight_hotkey, cfg.toggle_highlight_hotkey);
     }
 
     #[test]

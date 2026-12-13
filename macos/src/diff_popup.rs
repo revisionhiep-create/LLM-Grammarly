@@ -41,13 +41,13 @@ pub fn format_token_limit_popup_message(
 
     let body = match (kind, highlighted_only) {
         (TokenLimitKind::InputTooLong, false) => {
-            "This text exceeds Live Fix's token limit. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+            "This text exceeds Live Fix's token limit. Try highlighting a shorter section and pressing your hotkey, or use Review Docs."
         }
         (TokenLimitKind::InputTooLong, true) => {
             "This selection exceeds Live Fix's token limit. Try highlighting a shorter section or using Review Docs."
         }
         (TokenLimitKind::OutputTruncated, false) => {
-            "Live Fix hit its token limit before finishing. Try reviewing less text, switching to Highlight (selection) mode, or using Review Docs."
+            "Live Fix hit its token limit before finishing. Try highlighting a shorter section and pressing your hotkey, or use Review Docs."
         }
         (TokenLimitKind::OutputTruncated, true) => {
             "Live Fix hit its token limit before finishing. Try highlighting a shorter section or using Review Docs."
@@ -626,20 +626,20 @@ mod tests {
         let (title, body) =
             format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, false);
         assert_eq!(title, "Text too long (1,840 / ~1,550 tokens)");
-        assert!(body.contains("Highlight (selection) mode"));
-        assert!(body.contains("reviewing less text"));
+        assert!(body.contains("highlighting a shorter section"));
+        assert!(body.contains("Review Docs"));
 
         let (title_hl, body_hl) =
             format_token_limit_popup_message(TokenLimitKind::InputTooLong, 1840, 1550, true);
         assert_eq!(title_hl, "Text too long (1,840 / ~1,550 tokens)");
         assert!(body_hl.contains("highlighting a shorter section"));
-        assert!(!body_hl.contains("switching to Highlight"));
+        assert!(!body_hl.contains("pressing your hotkey"));
 
         let (title_trunc, body_trunc) =
             format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, false);
         assert_eq!(title_trunc, "Text too long (1,200 / ~1,550 tokens)");
         assert!(body_trunc.contains("hit its token limit"));
-        assert!(body_trunc.contains("Highlight (selection) mode"));
+        assert!(body_trunc.contains("pressing your hotkey"));
 
         let (title_trunc_hl, body_trunc_hl) =
             format_token_limit_popup_message(TokenLimitKind::OutputTruncated, 1200, 1550, true);

@@ -36,7 +36,6 @@ static void step_diff_popup_page_on_main(int delta);
 - (void)onShow:(id)sender;
 - (void)onToggle:(id)sender;
 - (void)onTurnOff:(id)sender;
-- (void)onToggleHighlight:(id)sender;
 - (void)onToggleWrongWords:(id)sender;
 - (void)onOpenSettings:(id)sender;
 - (void)onQuit:(id)sender;
@@ -49,7 +48,6 @@ static NSStatusItem *g_status_item = nil;
 static NSMenuItem *g_status_menu_item = nil;
 static NSMenuItem *g_toggle_menu_item = nil;
 static NSMenuItem *g_turn_off_menu_item = nil;
-static NSMenuItem *g_highlight_menu_item = nil;
 static NSMenuItem *g_wrong_words_menu_item = nil;
 static NSImage *g_icon_off = nil;
 static NSImage *g_icon_on = nil;
@@ -82,11 +80,6 @@ static __weak NSWindow *g_window = nil;
 - (void)onTurnOff:(id)sender {
     (void)sender;
     [self dispatchCommand:3];
-}
-
-- (void)onToggleHighlight:(id)sender {
-    (void)sender;
-    [self dispatchCommand:4];
 }
 
 - (void)onToggleWrongWords:(id)sender {
@@ -756,14 +749,6 @@ bool macos_shell_install(
 
         [menu addItem:[NSMenuItem separatorItem]];
 
-        g_highlight_menu_item = [[NSMenuItem alloc] initWithTitle:@"Fix highlighted text only"
-                                                           action:@selector(onToggleHighlight:)
-                                                    keyEquivalent:@""];
-        [g_highlight_menu_item setTarget:g_tray_target];
-        [g_highlight_menu_item setEnabled:YES];
-        [g_highlight_menu_item setState:NSControlStateValueOff];
-        [menu addItem:g_highlight_menu_item];
-
         g_wrong_words_menu_item = [[NSMenuItem alloc] initWithTitle:@"Fix wrong words (context)"
                                                              action:@selector(onToggleWrongWords:)
                                                       keyEquivalent:@""];
@@ -834,14 +819,10 @@ void macos_shell_sync_state(
 }
 
 void macos_shell_sync_toggles(
-    bool highlighted_only,
     bool fix_wrong_words,
     bool wrong_words_supported
 ) {
     run_on_main_async(^{
-        if (g_highlight_menu_item != nil) {
-            [g_highlight_menu_item setState:(highlighted_only ? NSControlStateValueOn : NSControlStateValueOff)];
-        }
         if (g_wrong_words_menu_item != nil) {
             [g_wrong_words_menu_item setEnabled:wrong_words_supported];
             [g_wrong_words_menu_item setState:((fix_wrong_words && wrong_words_supported) ? NSControlStateValueOn : NSControlStateValueOff)];
@@ -907,7 +888,6 @@ void macos_shell_shutdown(void) {
         g_status_menu_item = nil;
         g_toggle_menu_item = nil;
         g_turn_off_menu_item = nil;
-        g_highlight_menu_item = nil;
         g_wrong_words_menu_item = nil;
         g_tray_target = nil;
         g_icon_off = nil;

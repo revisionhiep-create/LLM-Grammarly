@@ -35,7 +35,6 @@ use crate::llm::{LlmHandle, PromptMode, TokenLimitError, TokenLimitKind};
 
 const HOTKEY_FIX_ID: i32 = 1;
 const HOTKEY_TOGGLE_POWER_ID: i32 = 2;
-const HOTKEY_TOGGLE_HIGHLIGHT_ID: i32 = 3;
 const HOTKEY_REWRITE_ID: i32 = 4;
 
 const WM_APP_CMD: u32 = WM_APP + 1;
@@ -80,7 +79,6 @@ pub enum HotkeyEvent {
         reply: Sender<Result<()>>,
     },
     TogglePowerRequested,
-    ToggleHighlightRequested,
 }
 
 enum HotkeyCmd {
@@ -92,10 +90,6 @@ enum HotkeyCmd {
         reply: Sender<()>,
     },
     SetTogglePower {
-        binding: Option<HotkeyBinding>,
-        reply: Sender<Result<()>>,
-    },
-    SetToggleHighlight {
         binding: Option<HotkeyBinding>,
         reply: Sender<Result<()>>,
     },
@@ -116,7 +110,6 @@ impl HotkeyController {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         llm: Arc<LlmHandle>,
-        fix_highlighted_only: Arc<AtomicBool>,
         fix_wrong_words: Arc<AtomicBool>,
         model_supports_wrong_words: Arc<AtomicBool>,
         model_supports_rewrite_clarity: Arc<AtomicBool>,
@@ -134,7 +127,6 @@ impl HotkeyController {
                 hotkey_thread(
                     tid_tx,
                     cmd_rx,
-                    fix_highlighted_only,
                     fix_wrong_words,
                     model_supports_wrong_words,
                     model_supports_rewrite_clarity,
@@ -191,24 +183,6 @@ impl HotkeyController {
         self.post_wake()?;
         rx.recv_timeout(Duration::from_secs(3))
             .map_err(|_| anyhow!("Timed out updating On / Off hotkey"))?
-    }
-
-    pub fn set_toggle_highlight(&self, binding: Option<HotkeyBinding>) -> Result<()> {
-        if let Some(b) = binding {
-            if !b.is_valid() {
-                bail!(
-                    "Invalid Highlight mode hotkey binding: {}",
-                    b.display_label()
-                );
-            }
-        }
-        let (tx, rx) = mpsc::channel();
-        self.cmd_tx
-            .send(HotkeyCmd::SetToggleHighlight { binding, reply: tx })
-            .map_err(|_| anyhow!("Hotkey thread stopped"))?;
-        self.post_wake()?;
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| anyhow!("Timed out updating Highlight mode hotkey"))?
     }
 
     pub fn set_rewrite(&self, binding: Option<HotkeyBinding>) -> Result<()> {
@@ -317,10 +291,6 @@ unsafe fn drain_hotkey_commands(
                 let res = update_aux_hotkey(HOTKEY_TOGGLE_POWER_ID, "On / Off", binding);
                 let _ = reply.send(res);
             }
-            HotkeyCmd::SetToggleHighlight { binding, reply } => {
-                let res = update_aux_hotkey(HOTKEY_TOGGLE_HIGHLIGHT_ID, "Highlight mode", binding);
-                let _ = reply.send(res);
-            }
             HotkeyCmd::SetRewrite { binding, reply } => {
                 let res = update_aux_hotkey(HOTKEY_REWRITE_ID, "Rewrite clarity", binding);
                 if res.is_ok() {
@@ -331,7 +301,6 @@ unsafe fn drain_hotkey_commands(
             HotkeyCmd::Quit => {
                 let _ = UnregisterHotKey(None, HOTKEY_FIX_ID);
                 let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_POWER_ID);
-                let _ = UnregisterHotKey(None, HOTKEY_TOGGLE_HIGHLIGHT_ID);
                 let _ = UnregisterHotKey(None, HOTKEY_REWRITE_ID);
                 return true;
             }
@@ -344,7 +313,6 @@ unsafe fn drain_hotkey_commands(
 fn hotkey_thread(
     tid_tx: Sender<u32>,
     cmd_rx: mpsc::Receiver<HotkeyCmd>,
-    fix_highlighted_only: Arc<AtomicBool>,
     fix_wrong_words: Arc<AtomicBool>,
     model_supports_wrong_words: Arc<AtomicBool>,
     model_supports_rewrite_clarity: Arc<AtomicBool>,
@@ -370,7 +338,6 @@ fn hotkey_thread(
         let in_progress = Arc::new(AtomicBool::new(false));
         let mut last_fix_trigger: Option<Instant> = None;
         let mut last_power_trigger: Option<Instant> = None;
-        let mut last_highlight_trigger: Option<Instant> = None;
 
         loop {
             let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
@@ -430,7 +397,6 @@ fn hotkey_thread(
                             } else {
                                 active_binding
                             };
-                            let highlighted_only = fix_highlighted_only.load(Ordering::Relaxed);
                             let prompt_mode = if is_rewrite {
                                 PromptMode::RewriteClarity
                             } else if fix_wrong_words.load(Ordering::Relaxed)
@@ -449,7 +415,6 @@ fn hotkey_thread(
                                     let _guard = guard;
                                     run_fix_pipeline(
                                         binding,
-                                        highlighted_only,
                                         prompt_mode,
                                         llm_clone,
                                         standby_clone,
@@ -471,15 +436,6 @@ fn hotkey_thread(
                             }
                             last_power_trigger = Some(now);
                             notify(HotkeyEvent::TogglePowerRequested);
-                        }
-                        HOTKEY_TOGGLE_HIGHLIGHT_ID => {
-                            if let Some(prev) = last_highlight_trigger {
-                                if now.duration_since(prev) < Duration::from_millis(250) {
-                                    continue;
-                                }
-                            }
-                            last_highlight_trigger = Some(now);
-                            notify(HotkeyEvent::ToggleHighlightRequested);
                         }
                         _ => {}
                     }
@@ -956,9 +912,16 @@ fn is_same_foreground(fg_before: HWND) -> bool {
     !fg_before.0.is_null() && fg_before == fg_after
 }
 
+fn should_fallback_to_select_all(copy_changed: bool, probe_text: &str, has_image: bool) -> bool {
+    !copy_changed || (probe_text.is_empty() && !has_image)
+}
+
+fn should_restore_clipboard_on_fallback_miss(copy_changed: bool) -> bool {
+    copy_changed
+}
+
 fn run_fix_pipeline(
     binding: HotkeyBinding,
-    fix_highlighted_only: bool,
     prompt_mode: PromptMode,
     llm: Arc<LlmHandle>,
     standby_mode: Arc<AtomicBool>,
@@ -971,44 +934,55 @@ fn run_fix_pipeline(
     let prev_clipboard = snapshot_clipboard();
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
-    let copied = if fix_highlighted_only {
-        send_ctrl_combo(b'C' as u16);
-        let mut ok = poll_clipboard_change(seq_before, 180);
-        if !ok {
-            thread::sleep(Duration::from_millis(80));
-            send_ctrl_combo(b'C' as u16);
-            ok = poll_clipboard_change(seq_before, 220);
+    send_ctrl_combo(b'C' as u16);
+    let copy_changed = poll_clipboard_change(seq_before, 150);
+    let mut probed_text: Option<String> = None;
+    let mut probed_has_image = false;
+    let used_selection = if copy_changed {
+        let probe = read_clipboard_text().unwrap_or_default();
+        let has_img = captured_clipboard_contains_image(&probe);
+        let fallback = should_fallback_to_select_all(true, &probe, has_img);
+        if !fallback {
+            probed_text = Some(probe);
+            probed_has_image = has_img;
         }
-        ok
+        !fallback
     } else {
+        false
+    };
+
+    let (captured, has_image) = if used_selection {
+        (probed_text.unwrap_or_default(), probed_has_image)
+    } else {
+        let seq_select_all = unsafe { GetClipboardSequenceNumber() };
         send_ctrl_combo(b'A' as u16);
         thread::sleep(Duration::from_millis(50));
         send_ctrl_combo(b'C' as u16);
-        let mut ok = poll_clipboard_change(seq_before, 220);
+        let mut ok = poll_clipboard_change(seq_select_all, 220);
         if !ok {
             send_ctrl_combo(b'A' as u16);
             thread::sleep(Duration::from_millis(120));
             send_ctrl_combo(b'C' as u16);
-            ok = poll_clipboard_change(seq_before, 280);
+            ok = poll_clipboard_change(seq_select_all, 280);
         }
-        ok
+        if !ok {
+            if should_restore_clipboard_on_fallback_miss(copy_changed) {
+                if let Some(prev) = prev_clipboard.as_ref() {
+                    let _ = restore_clipboard_snapshot(prev);
+                }
+            }
+            notify(HotkeyEvent::FixNotice("No text found to fix".to_string()));
+            return;
+        }
+        let text = read_clipboard_text().unwrap_or_default();
+        let img = captured_clipboard_contains_image(&text);
+        (text, img)
     };
 
-    if !copied {
-        let msg = if fix_highlighted_only {
-            "No highlighted text selected"
-        } else {
-            "No text found to fix"
-        };
-        notify(HotkeyEvent::FixNotice(msg.to_string()));
-        return;
-    }
-
-    let captured = read_clipboard_text().unwrap_or_default();
-    if captured_clipboard_contains_image(&captured) {
+    if has_image {
         dismiss_selection_and_restore(
             is_same_foreground(fg_before),
-            fix_highlighted_only,
+            used_selection,
             prev_clipboard.as_ref(),
         );
         notify(HotkeyEvent::FixProtectedImages);
@@ -1018,15 +992,10 @@ fn run_fix_pipeline(
     if captured.trim().is_empty() {
         dismiss_selection_and_restore(
             is_same_foreground(fg_before),
-            fix_highlighted_only,
+            used_selection,
             prev_clipboard.as_ref(),
         );
-        let msg = if fix_highlighted_only {
-            "No highlighted text selected"
-        } else {
-            "No text found to fix"
-        };
-        notify(HotkeyEvent::FixNotice(msg.to_string()));
+        notify(HotkeyEvent::FixNotice("No text found to fix".to_string()));
         return;
     }
 
@@ -1041,7 +1010,7 @@ fn run_fix_pipeline(
             Ok(Err(e)) => {
                 dismiss_selection_and_restore(
                     is_same_foreground(fg_before),
-                    fix_highlighted_only,
+                    used_selection,
                     prev_clipboard.as_ref(),
                 );
                 notify(HotkeyEvent::FixError(e.to_string()));
@@ -1050,7 +1019,7 @@ fn run_fix_pipeline(
             Err(_) => {
                 dismiss_selection_and_restore(
                     is_same_foreground(fg_before),
-                    fix_highlighted_only,
+                    used_selection,
                     prev_clipboard.as_ref(),
                 );
                 notify(HotkeyEvent::FixError(
@@ -1073,7 +1042,7 @@ fn run_fix_pipeline(
             if fixed == captured || fixed.trim().is_empty() {
                 dismiss_selection_and_restore(
                     same_window,
-                    fix_highlighted_only,
+                    used_selection,
                     prev_clipboard.as_ref(),
                 );
                 notify(HotkeyEvent::FixSucceeded {
@@ -1090,7 +1059,7 @@ fn run_fix_pipeline(
             if let Some(reason) = crate::llm::check_output_sanity(prompt_mode, &captured, &fixed) {
                 dismiss_selection_and_restore(
                     same_window,
-                    fix_highlighted_only,
+                    used_selection,
                     prev_clipboard.as_ref(),
                 );
                 notify(HotkeyEvent::FixSkipped {
@@ -1104,7 +1073,7 @@ fn run_fix_pipeline(
             if let Err(err) = write_clipboard_text(&fixed) {
                 dismiss_selection_and_restore(
                     same_window,
-                    fix_highlighted_only,
+                    used_selection,
                     prev_clipboard.as_ref(),
                 );
                 notify(HotkeyEvent::FixError(err.to_string()));
@@ -1146,7 +1115,7 @@ fn run_fix_pipeline(
             let same_window = is_same_foreground(fg_before);
             dismiss_selection_and_restore(
                 same_window,
-                fix_highlighted_only,
+                used_selection,
                 prev_clipboard.as_ref(),
             );
             if let Some(limit_err) = err.downcast_ref::<TokenLimitError>() {
@@ -1154,7 +1123,7 @@ fn run_fix_pipeline(
                     kind: limit_err.kind,
                     input_tokens: limit_err.input_tokens,
                     max_input_tokens: limit_err.max_input_tokens,
-                    highlighted_only: fix_highlighted_only,
+                    highlighted_only: used_selection,
                     source_window: if same_window { fg_before.0 as isize } else { 0 },
                 });
             } else {
@@ -1207,5 +1176,16 @@ mod tests {
         assert!(rtf_contains_image(br#"{\rtf1 {\shppict{\pict\jpegblip ffd8}}}"#));
         assert!(!rtf_contains_image(br#"{\rtf1 Literal path C:\\pict\\file.txt}"#));
         assert!(!rtf_contains_image(br#"{\rtf1 Normal \b bold \b0 text}"#));
+    }
+
+    #[test]
+    fn selection_first_fallback_decision_handles_text_empty_and_images() {
+        assert!(should_fallback_to_select_all(false, "anything", false));
+        assert!(should_fallback_to_select_all(true, "", false));
+        assert!(!should_fallback_to_select_all(true, "selected text", false));
+        assert!(!should_fallback_to_select_all(true, "", true));
+        assert!(!should_fallback_to_select_all(true, "hi \u{FFFC}", true));
+        assert!(should_restore_clipboard_on_fallback_miss(true));
+        assert!(!should_restore_clipboard_on_fallback_miss(false));
     }
 }
