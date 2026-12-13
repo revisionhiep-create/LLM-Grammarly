@@ -37,6 +37,9 @@ use crate::taskbar::{
     restore_window_position, save_document_dialog, set_launch_at_login, set_window_dark_titlebar,
     ShellBridge, ShellCommand, TaskbarProgress,
 };
+use crate::updater::{
+    check_for_updates, download_update, ReleaseInfo, UpdateCheckOutcome, UpdateDownloadProgress,
+};
 use crate::widgets::{
     apply_theme_visuals, card_frame, chip_button, draw_neutral_progress_bar, font_regular,
     font_semibold, format_bytes, format_eta, format_speed, hairline_divider,
@@ -77,6 +80,52 @@ enum PendingDocAction {
     CloseDoc,
     LoadDoc(PathBuf),
     QuitApp,
+}
+
+#[derive(Debug, Clone)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: f64,
+    },
+    Downloaded {
+        info: ReleaseInfo,
+        path: PathBuf,
+    },
+    Error {
+        message: String,
+        retry_info: Option<ReleaseInfo>,
+    },
+}
+
+enum UpdateEvent {
+    CheckDone(anyhow::Result<UpdateCheckOutcome>),
+    DownloadProgress(UpdateDownloadProgress),
+    DownloadDone(anyhow::Result<PathBuf>),
+}
+
+struct UpdateUiState {
+    phase: UpdatePhase,
+    rx: Option<Receiver<UpdateEvent>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for UpdateUiState {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            rx: None,
+            cancel: None,
+        }
+    }
 }
 
 struct DocReviewUiState {
@@ -379,6 +428,7 @@ pub struct KeyboardLlmApp {
     active_tab: ActiveTab,
     doc_state: DocReviewUiState,
     ignore_state: IgnoreWordsUiState,
+    update_state: UpdateUiState,
 }
 
 impl KeyboardLlmApp {
@@ -623,6 +673,172 @@ impl KeyboardLlmApp {
             active_tab: ActiveTab::LiveFix,
             doc_state,
             ignore_state: IgnoreWordsUiState::default(),
+            update_state: UpdateUiState::default(),
+        }
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(cancel) = self.update_state.cancel.as_ref() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.update_state.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+        ) {
+            return;
+        }
+        self.cancel_update_download();
+        let (tx, rx) = mpsc::channel();
+        self.update_state.rx = Some(rx);
+        self.update_state.cancel = None;
+        self.update_state.phase = UpdatePhase::Checking;
+        let ctx_c = ctx.clone();
+        if thread::Builder::new()
+            .name("update-check".to_string())
+            .spawn(move || {
+                let res = check_for_updates(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(UpdateEvent::CheckDone(res));
+                ctx_c.request_repaint();
+            })
+            .is_err()
+        {
+            self.update_state.rx = None;
+            self.update_state.phase = UpdatePhase::Error {
+                message: "Could not start background update check thread".to_string(),
+                retry_info: None,
+            };
+        }
+    }
+
+    fn start_update_download(&mut self, info: ReleaseInfo, ctx: &egui::Context) {
+        self.cancel_update_download();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_c = Arc::clone(&cancel);
+        let total = info.asset_size;
+        let info_c = info.clone();
+        let ctx_c = ctx.clone();
+
+        self.update_state.rx = Some(rx);
+        self.update_state.cancel = Some(cancel);
+        self.update_state.phase = UpdatePhase::Downloading {
+            info,
+            downloaded: 0,
+            total,
+            speed_bps: 0.0,
+        };
+
+        if thread::Builder::new()
+            .name("update-download".to_string())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let ctx_prog = ctx_c.clone();
+                let res = download_update(&info_c, cancel_c, move |p| {
+                    let _ = tx_prog.send(UpdateEvent::DownloadProgress(p));
+                    ctx_prog.request_repaint();
+                });
+                let _ = tx.send(UpdateEvent::DownloadDone(res));
+                ctx_c.request_repaint();
+            })
+            .is_err()
+        {
+            let retry = match &self.update_state.phase {
+                UpdatePhase::Downloading { info, .. } => Some(info.clone()),
+                _ => None,
+            };
+            self.update_state.rx = None;
+            self.update_state.cancel = None;
+            self.update_state.phase = UpdatePhase::Error {
+                message: "Could not start background update download thread".to_string(),
+                retry_info: retry,
+            };
+        }
+    }
+
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        let mut drained = Vec::new();
+        if let Some(rx) = self.update_state.rx.as_ref() {
+            while let Ok(evt) = rx.try_recv() {
+                drained.push(evt);
+            }
+        }
+        for evt in drained {
+            match evt {
+                UpdateEvent::CheckDone(res) => {
+                    self.update_state.rx = None;
+                    self.update_state.cancel = None;
+                    match res {
+                        Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                            self.update_state.phase = UpdatePhase::UpToDate {
+                                checked_version: latest,
+                            };
+                        }
+                        Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                            self.update_state.phase = UpdatePhase::Available(info);
+                        }
+                        Err(err) => {
+                            self.update_state.phase = UpdatePhase::Error {
+                                message: err.to_string(),
+                                retry_info: None,
+                            };
+                        }
+                    }
+                }
+                UpdateEvent::DownloadProgress(p) => {
+                    if let UpdatePhase::Downloading {
+                        downloaded,
+                        total,
+                        speed_bps,
+                        ..
+                    } = &mut self.update_state.phase
+                    {
+                        *downloaded = p.downloaded;
+                        if p.total.is_some() {
+                            *total = p.total;
+                        }
+                        *speed_bps = p.speed_bps;
+                    }
+                }
+                UpdateEvent::DownloadDone(res) => {
+                    self.update_state.rx = None;
+                    self.update_state.cancel = None;
+                    let current_info = match &self.update_state.phase {
+                        UpdatePhase::Downloading { info, .. } => Some(info.clone()),
+                        _ => None,
+                    };
+                    match res {
+                        Ok(path) => {
+                            if let Some(info) = current_info {
+                                self.update_state.phase = UpdatePhase::Downloaded { info, path };
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if msg.contains("cancelled") {
+                                if let Some(info) = current_info {
+                                    self.update_state.phase = UpdatePhase::Available(info);
+                                } else {
+                                    self.update_state.phase = UpdatePhase::Idle;
+                                }
+                            } else {
+                                self.update_state.phase = UpdatePhase::Error {
+                                    message: msg,
+                                    retry_info: current_info,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            self.update_state.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
 
@@ -3388,6 +3604,7 @@ impl KeyboardLlmApp {
     fn render_settings_general(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         theme: &ThemeColors,
         phase: &AppPhase,
         error: Option<&str>,
@@ -3656,6 +3873,278 @@ impl KeyboardLlmApp {
                 self.shared_show_notifications
                     .store(self.config.show_notifications, Ordering::Relaxed);
                 self.save_current_config();
+            }
+        });
+
+        // 4. Updates Card
+        card_frame(theme).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            section_overline(ui, theme, "UPDATES");
+
+            let busy_checking = matches!(
+                self.update_state.phase,
+                UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+            );
+            ui.horizontal(|ui| {
+                ui.label(text_regular(
+                    format!("Current version: v{}", env!("CARGO_PKG_VERSION")),
+                    12.5,
+                    theme.text_primary,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let check_lbl = if matches!(self.update_state.phase, UpdatePhase::Checking) {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    };
+                    if ui
+                        .add_enabled(
+                            !busy_checking,
+                            egui::Button::new(text_semibold(
+                                check_lbl,
+                                12.0,
+                                theme.text_primary,
+                            ))
+                            .fill(theme.btn_sec_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .min_size(egui::vec2(130.0, 27.0)),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_check(ctx);
+                    }
+                });
+            });
+
+            let mut download_now: Option<ReleaseInfo> = None;
+            let mut open_notes_url: Option<String> = None;
+            let mut open_folder_path: Option<PathBuf> = None;
+            let mut cancel_now = false;
+
+            match &self.update_state.phase {
+                UpdatePhase::Idle => {
+                    ui.label(text_regular(
+                        "Checks GitHub Releases only when you click Check for Updates.",
+                        11.5,
+                        theme.text_muted,
+                    ));
+                }
+                UpdatePhase::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(text_regular(
+                            "Checking GitHub Releases...",
+                            12.0,
+                            theme.text_muted,
+                        ));
+                    });
+                }
+                UpdatePhase::UpToDate { checked_version } => {
+                    ui.label(text_semibold(
+                        format!("You're up to date (v{checked_version})."),
+                        12.0,
+                        theme.dot_ready,
+                    ));
+                }
+                UpdatePhase::Available(info) => {
+                    egui::Frame::new()
+                        .fill(theme.bg_callout)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let size_note = info
+                                .asset_size
+                                .map(|sz| format!(" · {}", format_bytes(sz)))
+                                .unwrap_or_default();
+                            ui.label(text_semibold(
+                                format!("Update available: v{}{size_note}", info.version),
+                                12.5,
+                                theme.text_primary,
+                            ));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if primary_button(
+                                    ui,
+                                    theme,
+                                    &format!("Download v{}", info.version),
+                                    true,
+                                    egui::vec2(132.0, 27.0),
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    download_now = Some(info.clone());
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(text_semibold(
+                                            "Release Notes",
+                                            11.5,
+                                            theme.text_primary,
+                                        ))
+                                        .fill(theme.btn_sec_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(egui::vec2(104.0, 27.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    open_notes_url = Some(info.release_url.clone());
+                                }
+                            });
+                        });
+                }
+                UpdatePhase::Downloading {
+                    info,
+                    downloaded,
+                    total,
+                    speed_bps,
+                } => {
+                    let dl = *downloaded;
+                    let (frac, pct_text) = if let Some(tot) = total.filter(|&t| t > 0) {
+                        let f = (dl as f64 / tot as f64).clamp(0.0, 1.0) as f32;
+                        (
+                            f,
+                            format!(
+                                "Downloading v{} — {:.0}% ({} / {}) · {}",
+                                info.version,
+                                f * 100.0,
+                                format_bytes(dl),
+                                format_bytes(tot),
+                                format_speed(*speed_bps),
+                            ),
+                        )
+                    } else {
+                        (
+                            0.0,
+                            format!(
+                                "Downloading v{} — {} · {}",
+                                info.version,
+                                format_bytes(dl),
+                                format_speed(*speed_bps),
+                            ),
+                        )
+                    };
+                    ui.label(text_regular(pct_text, 11.5, theme.text_muted));
+                    draw_neutral_progress_bar(ui, theme, frac, total.is_none());
+                    if ui
+                        .add(
+                            egui::Button::new(text_regular("Cancel", 11.5, theme.text_muted))
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(72.0, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel_now = true;
+                    }
+                }
+                UpdatePhase::Downloaded { info, path } => {
+                    egui::Frame::new()
+                        .fill(theme.bg_callout)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.dot_ready))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.label(text_semibold(
+                                format!("Downloaded v{}", info.version),
+                                12.5,
+                                theme.dot_ready,
+                            ));
+                            let fname = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("LLM-Grammarly.exe");
+                            ui.label(text_regular(
+                                format!(
+                                    "Saved as {fname}. Close LLM Grammarly and replace LLM-Grammarly.exe with the new file."
+                                ),
+                                11.5,
+                                theme.text_muted,
+                            ));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if primary_button(
+                                    ui,
+                                    theme,
+                                    "Open Folder",
+                                    true,
+                                    egui::vec2(106.0, 26.0),
+                                    12.0,
+                                )
+                                .clicked()
+                                {
+                                    if let Some(parent) = path.parent() {
+                                        open_folder_path = Some(parent.to_path_buf());
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(text_semibold(
+                                            "Release Notes",
+                                            11.5,
+                                            theme.text_primary,
+                                        ))
+                                        .fill(theme.btn_sec_bg)
+                                        .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .min_size(egui::vec2(104.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    open_notes_url = Some(info.release_url.clone());
+                                }
+                            });
+                        });
+                }
+                UpdatePhase::Error {
+                    message,
+                    retry_info,
+                } => {
+                    let msg = message.clone();
+                    let retry = retry_info.clone();
+                    self.render_error_banner(ui, theme, &msg);
+                    if let Some(info) = retry {
+                        if primary_button(
+                            ui,
+                            theme,
+                            &format!("Download v{}", info.version),
+                            true,
+                            egui::vec2(132.0, 27.0),
+                            12.0,
+                        )
+                        .clicked()
+                        {
+                            download_now = Some(info);
+                        }
+                    }
+                }
+            }
+
+            if cancel_now {
+                self.cancel_update_download();
+            }
+            if let Some(info) = download_now {
+                self.start_update_download(info, ctx);
+            }
+            if let Some(url) = open_notes_url {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            if let Some(folder) = open_folder_path {
+                if let Err(err) = open_folder_in_explorer(&folder) {
+                    self.update_state.phase = UpdatePhase::Error {
+                        message: err.to_string(),
+                        retry_info: None,
+                    };
+                }
             }
         });
     }
@@ -4360,6 +4849,7 @@ impl KeyboardLlmApp {
                                         SettingsTab::General => {
                                             self.render_settings_general(
                                                 ui,
+                                                ctx,
                                                 theme,
                                                 phase,
                                                 error,
@@ -4674,6 +5164,7 @@ fn build_side_diff_jobs(
 
 impl Drop for KeyboardLlmApp {
     fn drop(&mut self) {
+        self.cancel_update_download();
         if let Some(cancel) = self.doc_state.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -4717,6 +5208,7 @@ impl eframe::App for KeyboardLlmApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.doc_state.pending_discard_action = Some(PendingDocAction::QuitApp);
             } else {
+                self.cancel_update_download();
                 if let Some(cancel) = self.doc_state.cancel.as_ref() {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -4724,6 +5216,8 @@ impl eframe::App for KeyboardLlmApp {
                 let _ = self.ctrl_tx.send(CtrlCmd::ShutdownController);
             }
         }
+
+        self.poll_update_events(ctx);
 
         let was_recording_hotkey = self.recording_hotkey.is_some();
         self.handle_hotkey_recording(ctx);

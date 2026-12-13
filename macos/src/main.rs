@@ -12,6 +12,7 @@ mod icon_render;
 mod ignore_words;
 mod llm;
 mod taskbar;
+mod updater;
 mod widgets;
 
 use anyhow::{anyhow, bail, Result};
