@@ -49,7 +49,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: macos -> target
-          prefix-key: macos-${{ matrix.arch }}
+          prefix-key: macos-${{ matrix.arch }}-no-openssl
 
       - name: Ensure CMake is installed
         run: |
@@ -60,6 +60,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
           CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
           GGML_METAL_EMBED_LIBRARY: "ON"
           GGML_NATIVE: "OFF"
         run: cargo test --target ${{ matrix.target }}
@@ -69,6 +70,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
           CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
           GGML_METAL_EMBED_LIBRARY: "ON"
           GGML_NATIVE: "OFF"
           MACOS_ICONSET_DIR: ${{ runner.temp }}/AppIcon.iconset
