@@ -5,8 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf";
+pub const GEMMA_4_E2B_MODEL_URL: &str = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf";
 pub const CPU_STRONG_MODEL_URL: &str = "https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/main/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf";
 pub const CPU_WEAK_MODEL_URL: &str = "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q8_0.gguf";
+pub const LOCAL_MODEL_URL_PREFIX: &str = "local://";
 pub const DEFAULT_BACKUP_KEEP_COUNT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -17,36 +19,114 @@ pub enum ComputeMode {
     Cpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModelPreset {
-    pub label: &'static str,
-    pub summary: &'static str,
-    pub tooltip: &'static str,
-    pub min_width: f32,
-    pub url: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelTier {
+    BestQuality,
+    BalancedCpu,
+    UltraLight,
 }
 
-pub const MODEL_PRESETS: [ModelPreset; 3] = [
+impl ModelTier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BestQuality => "Best Quality",
+            Self::BalancedCpu => "Balanced CPU",
+            Self::UltraLight => "Ultra-Light CPU",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::BestQuality => "GPU or fast CPU",
+            Self::BalancedCpu => "Fast everyday CPU / iGPU",
+            Self::UltraLight => "Older or low-RAM CPU",
+        }
+    }
+}
+
+pub const MODEL_TIERS: [ModelTier; 3] = [
+    ModelTier::BestQuality,
+    ModelTier::BalancedCpu,
+    ModelTier::UltraLight,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPreset {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub tier: ModelTier,
+    pub size_label: &'static str,
+    pub summary: &'static str,
+    pub tagline: &'static str,
+    pub tooltip: &'static str,
+    pub url: &'static str,
+    pub is_uncensored: bool,
+    pub is_default: bool,
+    pub supports_wrong_words: bool,
+    pub supports_rewrite_clarity: bool,
+}
+
+pub const MODEL_PRESETS: [ModelPreset; 4] = [
     ModelPreset {
-        label: "GPU",
-        summary: "Qwen3.5-4B uncensored, ~2.5 GB",
-        tooltip: "Qwen3.5-4B Uncensored Q4_K_M (~2.52 GB) — Default model, recommended for GPUs",
-        min_width: 56.0,
+        key: "qwen35-4b",
+        name: "Qwen3.5-4B",
+        label: "Qwen3.5-4B",
+        tier: ModelTier::BestQuality,
+        size_label: "2.5 GB",
+        summary: "Qwen3.5-4B Uncensored, ~2.5 GB",
+        tagline: "Sharpest subtle errors & uncensored edits (GPU / fast CPU)",
+        tooltip: "Qwen3.5-4B Uncensored Q4_K_M (~2.52 GB) — Default model with the strongest accuracy across grammar, wrong-word slips, and clarity rewrites",
         url: DEFAULT_MODEL_URL,
+        is_uncensored: true,
+        is_default: true,
+        supports_wrong_words: true,
+        supports_rewrite_clarity: true,
     },
     ModelPreset {
-        label: "CPU Strong",
-        summary: "Qwen3.5-2B uncensored, ~1.2 GB",
-        tooltip: "Qwen3.5-2B Uncensored Q4_K_M (~1.21 GB) — Fast 2B uncensored model for modern CPUs / Intel iGPUs",
-        min_width: 88.0,
+        key: "gemma-4-e2b",
+        name: "Gemma 4 E2B",
+        label: "Gemma 4 E2B",
+        tier: ModelTier::BalancedCpu,
+        size_label: "2.9 GB",
+        summary: "Gemma 4 E2B, ~2.9 GB",
+        tagline: "Natural everyday clarity, email flow & fast CPU speed",
+        tooltip: "Google Gemma 4 E2B Q4_K_M (~2.89 GB) — Fast on-device CPU throughput with natural-sounding clarity & email rewrites",
+        url: GEMMA_4_E2B_MODEL_URL,
+        is_uncensored: false,
+        is_default: false,
+        supports_wrong_words: true,
+        supports_rewrite_clarity: true,
+    },
+    ModelPreset {
+        key: "qwen35-2b",
+        name: "Qwen3.5-2B",
+        label: "Qwen3.5-2B",
+        tier: ModelTier::BalancedCpu,
+        size_label: "1.2 GB",
+        summary: "Qwen3.5-2B Uncensored, ~1.2 GB",
+        tagline: "Compact 2B uncensored model for fast CPU / iGPU",
+        tooltip: "Qwen3.5-2B Uncensored Q4_K_M (~1.21 GB) — Low memory footprint with full grammar, wrong-word, and rewrite support",
         url: CPU_STRONG_MODEL_URL,
+        is_uncensored: true,
+        is_default: false,
+        supports_wrong_words: true,
+        supports_rewrite_clarity: true,
     },
     ModelPreset {
-        label: "CPU Weak",
+        key: "qwen35-0.8b",
+        name: "Qwen3.5-0.8B",
+        label: "Qwen3.5-0.8B",
+        tier: ModelTier::UltraLight,
+        size_label: "774 MB",
         summary: "Qwen3.5-0.8B Q8_0, ~774 MB",
-        tooltip: "Qwen3.5-0.8B Q8_0 (~774 MB) — Lightweight high-precision 0.8B model for older or low-RAM CPUs",
-        min_width: 82.0,
+        tagline: "Tiny & fast for older/low-RAM CPUs (grammar only)",
+        tooltip: "Qwen3.5-0.8B Q8_0 (~774 MB) — Ultra-lightweight proofreading for spelling & grammar on low-RAM CPUs",
         url: CPU_WEAK_MODEL_URL,
+        is_uncensored: false,
+        is_default: false,
+        supports_wrong_words: false,
+        supports_rewrite_clarity: false,
     },
 ];
 
@@ -55,37 +135,50 @@ pub fn preset_for_url(normalized_url: Option<&str>) -> Option<&'static ModelPres
     MODEL_PRESETS.iter().find(|p| p.url == url)
 }
 
+pub fn preset_for_filename(file_name: &str) -> Option<&'static ModelPreset> {
+    MODEL_PRESETS
+        .iter()
+        .find(|p| display_model_name(p.url).eq_ignore_ascii_case(file_name))
+}
+
 pub fn preset_by_key(key: &str) -> Option<&'static ModelPreset> {
     match key.trim().to_ascii_lowercase().as_str() {
-        "gpu" => Some(&MODEL_PRESETS[0]),
-        "cpu-strong" | "cpu_strong" => Some(&MODEL_PRESETS[1]),
-        "cpu-weak" | "cpu_weak" => Some(&MODEL_PRESETS[2]),
+        "qwen35-4b" | "qwen3.5-4b" | "gpu" => Some(&MODEL_PRESETS[0]),
+        "gemma-4-e2b" | "gemma4" | "gemma-4" => Some(&MODEL_PRESETS[1]),
+        "qwen35-2b" | "qwen3.5-2b" | "cpu-strong" | "cpu_strong" => Some(&MODEL_PRESETS[2]),
+        "qwen35-0.8b" | "qwen3.5-0.8b" | "cpu-weak" | "cpu_weak" => Some(&MODEL_PRESETS[3]),
         _ => None,
     }
 }
 
 pub fn supports_wrong_word_fix(normalized_url: Option<&str>) -> bool {
-    normalized_url != Some(CPU_WEAK_MODEL_URL)
+    preset_for_url(normalized_url).map_or(true, |p| p.supports_wrong_words)
 }
 
 pub fn model_path_supports_wrong_word_fix(path: &Path) -> bool {
-    let weak_name = display_model_name(CPU_WEAK_MODEL_URL);
     path.file_name()
         .and_then(|s| s.to_str())
-        .map(|name| !name.eq_ignore_ascii_case(&weak_name))
-        .unwrap_or(true)
+        .and_then(preset_for_filename)
+        .map_or(true, |p| p.supports_wrong_words)
 }
 
 pub fn supports_rewrite_clarity(normalized_url: Option<&str>) -> bool {
-    normalized_url != Some(CPU_WEAK_MODEL_URL)
+    preset_for_url(normalized_url).map_or(true, |p| p.supports_rewrite_clarity)
 }
 
 pub fn model_path_supports_rewrite_clarity(path: &Path) -> bool {
-    let weak_name = display_model_name(CPU_WEAK_MODEL_URL);
     path.file_name()
         .and_then(|s| s.to_str())
-        .map(|name| !name.eq_ignore_ascii_case(&weak_name))
-        .unwrap_or(true)
+        .and_then(preset_for_filename)
+        .map_or(true, |p| p.supports_rewrite_clarity)
+}
+
+pub fn is_local_model_url(url: &str) -> bool {
+    url.trim().starts_with(LOCAL_MODEL_URL_PREFIX)
+}
+
+pub fn local_file_url(file_name: &str) -> String {
+    format!("{LOCAL_MODEL_URL_PREFIX}{}", file_name.trim())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +577,19 @@ pub fn normalize_model_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("Model download link cannot be empty");
     }
+    if let Some(local_name) = trimmed.strip_prefix(LOCAL_MODEL_URL_PREFIX) {
+        let name = local_name.trim();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            bail!("Local model reference must name a file in the storage folder");
+        }
+        return Ok(format!("{LOCAL_MODEL_URL_PREFIX}{name}"));
+    }
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         bail!("Model download link must start with https:// or http://");
     }
@@ -536,11 +642,17 @@ fn raw_url_filename(normalized_url: &str) -> String {
 
 /// Returns the local GGUF file path inside the active model storage folder.
 pub fn local_model_path(storage_dir: &Path, normalized_url: &str) -> PathBuf {
+    if let Some(local_name) = normalized_url.strip_prefix(LOCAL_MODEL_URL_PREFIX) {
+        return storage_dir.join(local_name);
+    }
     storage_dir.join(raw_url_filename(normalized_url))
 }
 
 /// Returns the human-friendly model filename.
 pub fn display_model_name(normalized_url: &str) -> String {
+    if let Some(local_name) = normalized_url.strip_prefix(LOCAL_MODEL_URL_PREFIX) {
+        return local_name.to_string();
+    }
     raw_url_filename(normalized_url)
 }
 
@@ -782,10 +894,46 @@ mod tests {
             None
         );
         assert_eq!(preset_for_url(None), None);
+        assert_eq!(preset_by_key("qwen35-4b"), Some(&MODEL_PRESETS[0]));
         assert_eq!(preset_by_key("gpu"), Some(&MODEL_PRESETS[0]));
-        assert_eq!(preset_by_key("CPU-STRONG"), Some(&MODEL_PRESETS[1]));
-        assert_eq!(preset_by_key("cpu_weak"), Some(&MODEL_PRESETS[2]));
+        assert_eq!(preset_by_key("gemma-4-e2b"), Some(&MODEL_PRESETS[1]));
+        assert_eq!(preset_by_key("gemma4"), Some(&MODEL_PRESETS[1]));
+        assert_eq!(preset_by_key("qwen35-2b"), Some(&MODEL_PRESETS[2]));
+        assert_eq!(preset_by_key("CPU-STRONG"), Some(&MODEL_PRESETS[2]));
+        assert_eq!(preset_by_key("qwen35-0.8b"), Some(&MODEL_PRESETS[3]));
+        assert_eq!(preset_by_key("cpu_weak"), Some(&MODEL_PRESETS[3]));
         assert_eq!(preset_by_key("unknown"), None);
+
+        assert_eq!(
+            preset_for_filename("gemma-4-E2B-it-Q4_K_M.gguf"),
+            Some(&MODEL_PRESETS[1])
+        );
+        assert_eq!(
+            preset_for_filename("Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"),
+            Some(&MODEL_PRESETS[2])
+        );
+        assert_eq!(preset_for_filename("custom.gguf"), None);
+
+        let local_norm = normalize_model_url("  local://custom-model.gguf  ").unwrap();
+        assert_eq!(local_norm, "local://custom-model.gguf");
+        assert!(is_local_model_url(&local_norm));
+        assert_eq!(
+            local_model_path(Path::new("C:\\Models"), &local_norm),
+            PathBuf::from("C:\\Models\\custom-model.gguf")
+        );
+
+        let spaced_local = normalize_model_url("  local://My Model (Q4).gguf  ").unwrap();
+        assert_eq!(spaced_local, "local://My Model (Q4).gguf");
+        assert_eq!(display_model_name(&spaced_local), "My Model (Q4).gguf");
+        assert_eq!(
+            local_model_path(Path::new("C:\\Models"), &spaced_local),
+            PathBuf::from("C:\\Models\\My Model (Q4).gguf")
+        );
+
+        assert!(normalize_model_url("local://").is_err());
+        assert!(normalize_model_url("local://.").is_err());
+        assert!(normalize_model_url("local://..").is_err());
+        assert!(normalize_model_url("local://sub/a.gguf").is_err());
     }
 
     #[test]

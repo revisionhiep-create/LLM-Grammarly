@@ -8,8 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    local_model_path, model_path_supports_rewrite_clarity, model_path_supports_wrong_word_fix,
-    normalize_model_url, ComputeMode, DiffPopupDismiss, HotkeyBinding,
+    is_local_model_url, local_model_path, model_path_supports_rewrite_clarity,
+    model_path_supports_wrong_word_fix, normalize_model_url, ComputeMode, DiffPopupDismiss,
+    HotkeyBinding,
 };
 use crate::diff_popup::{
     build_paragraph_diffs, format_skipped_popup_message, format_token_limit_popup_message,
@@ -301,6 +302,20 @@ pub fn controller_loop(
             }
             return;
         }
+        if is_local_model_url(&norm) {
+            let _ = tx.send(CtrlCmd::DownloadFinished {
+                dest: dest.clone(),
+                compute_mode,
+                res: Err(anyhow::anyhow!(
+                    "Local model file not found in storage folder: {}",
+                    dest.display()
+                )),
+                turn_on_after,
+                restore_on_cancel,
+                prev_backend_desc,
+            });
+            return;
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -485,6 +500,17 @@ pub fn controller_loop(
                         continue;
                     }
                 };
+                if is_local_model_url(&norm) {
+                    let dest = local_model_path(&storage_dir, &norm);
+                    if !dest.exists() {
+                        state.lock().unwrap().error = Some(format!(
+                            "Local model file not found in storage folder: {}",
+                            dest.display()
+                        ));
+                        sync_shell(false, false, Some(TaskbarProgress::None));
+                        continue;
+                    }
+                }
                 if was_standby {
                     hotkey.disable();
                 }
@@ -592,6 +618,17 @@ pub fn controller_loop(
                         continue;
                     }
                 };
+                if is_local_model_url(&norm) {
+                    let dest = local_model_path(&storage_dir, &norm);
+                    if !dest.exists() {
+                        state.lock().unwrap().error = Some(format!(
+                            "Local model file not found in storage folder: {}",
+                            dest.display()
+                        ));
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
                 if is_armed {
                     hotkey.disable();
                     shared_standby.store(false, Ordering::SeqCst);

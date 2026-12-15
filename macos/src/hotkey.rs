@@ -464,7 +464,7 @@ fn hotkey_thread(
                         let is_rewrite = id == HOTKEY_REWRITE_ID;
                         if is_rewrite && !model_supports_rewrite_clarity.load(Ordering::Relaxed) {
                             notify(HotkeyEvent::FixNotice(
-                                "Rewrite Clarity requires GPU (4B), CPU Strong (2B), or a custom model"
+                                "Rewrite Clarity requires Qwen3.5-4B, Gemma 4 E2B, Qwen3.5-2B, or a custom model"
                                     .to_string(),
                             ));
                             continue;

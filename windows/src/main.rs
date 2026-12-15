@@ -89,10 +89,10 @@ fn parse_self_test_opts() -> Result<SelfTestOpts> {
             }
             "--preset" => {
                 let key = args.next().ok_or_else(|| {
-                    anyhow!("--preset requires one of: gpu, cpu-strong, cpu-weak")
+                    anyhow!("--preset requires one of: qwen35-4b, gemma-4-e2b, qwen35-2b, qwen35-0.8b (or gpu, cpu-strong, cpu-weak)")
                 })?;
                 let preset = config::preset_by_key(&key).ok_or_else(|| {
-                    anyhow!("Unknown preset '{key}' (expected gpu, cpu-strong, or cpu-weak)")
+                    anyhow!("Unknown preset '{key}' (expected qwen35-4b, gemma-4-e2b, qwen35-2b, qwen35-0.8b, gpu, cpu-strong, or cpu-weak)")
                 })?;
                 model_url = preset.url.to_string();
             }
@@ -224,6 +224,16 @@ fn run_self_test() -> Result<()> {
             llm::PromptMode::GrammarOnly,
             "keep this <text>helo wrold</text> tag intact",
         ),
+        (
+            "Long paragraph SWA window stress",
+            llm::PromptMode::GrammarOnly,
+            "Yesterday morning our engineering team met with the operations group to review why the nightly database backup job took longer than expected across three regional clusters. Several engineers noticed that old diagnostic logs were still being archived alongside active customer tables, which doubled disk throughput during peak maintenance hours. To keep the schedule predictable, we agreed to split log archiving into a separate background task starting next Tuesday. Meanwhile, the support team asked whether the updated status page will display regional maintenance windows automatically, and Sarah confirmed that the front end change is already queued for testing. Please remind everyone to verify there local configuration files before Friday afternoon so nobody hits a surprise timeout during the rollout.",
+        ),
+        (
+            "Post-SWA short follow-up",
+            llm::PromptMode::GrammarOnly,
+            "please check the new schedule befor noon today",
+        ),
     ];
 
     if config::supports_rewrite_clarity(Some(&opts.model_url)) {
@@ -237,6 +247,11 @@ fn run_self_test() -> Result<()> {
                 "Rewrite mode wordy paragraph",
                 llm::PromptMode::RewriteClarity,
                 "I am writing this email in order to let you know that due to the fact that several line items are unclear, we need additional details before Friday.",
+            ),
+            (
+                "Rewrite mode casual clarity",
+                llm::PromptMode::RewriteClarity,
+                "Basically the thing is that we kinda pushed the release back till tuesday cuz QA found two weird login bugs on mobile.",
             ),
         ]);
     }
@@ -262,6 +277,11 @@ fn run_self_test() -> Result<()> {
                 "Wrong-word missing words",
                 llm::PromptMode::GrammarAndWrongWords,
                 "can you me the updated link before the meeting? i forgot lock the office door yesterday",
+            ),
+            (
+                "Wrong-word missing articles & verbs",
+                llm::PromptMode::GrammarAndWrongWords,
+                "please send invoice to finance department by noon, we need verify the total before Friday",
             ),
             (
                 "Wrong-word anti-overcorrection",
@@ -353,6 +373,18 @@ fn run_self_test() -> Result<()> {
             "Literal delimiter tag preservation" => {
                 if !output.contains("<text>") || !output.contains("</text>") {
                     bail!("Literal delimiter tag was stripped: {output:?}");
+                }
+            }
+            "Long paragraph SWA window stress" => {
+                if !lower.contains("their local configuration")
+                    || !lower.contains("operations group")
+                {
+                    bail!("Long paragraph SWA window stress check failed: {output:?}");
+                }
+            }
+            "Post-SWA short follow-up" => {
+                if !lower.contains("before noon") || !lower.contains("schedule") {
+                    bail!("Post-SWA short follow-up check failed: {output:?}");
                 }
             }
             "Rewrite mode instruction prompt" => {

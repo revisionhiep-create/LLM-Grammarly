@@ -14,12 +14,13 @@ use crate::backup::{
 };
 use crate::config::{
     default_backup_dir, default_model_dir, delete_cached_model_file, display_model_name,
-    effective_model_dir, format_idle_unload_label, ignore_word_collides, list_cached_models,
-    load_config, local_model_path, model_path_supports_rewrite_clarity,
-    model_path_supports_wrong_word_fix, normalize_ignore_words, normalize_model_url,
-    partial_download_path, preset_for_url, save_config, supports_rewrite_clarity,
-    supports_wrong_word_fix, AppConfig, CachedModelFile, ComputeMode, HotkeyBinding,
-    IgnoreWordEntry, WindowState, DIFF_POPUP_DISMISS_OPTIONS, IDLE_UNLOAD_OPTIONS, MODEL_PRESETS,
+    effective_model_dir, format_idle_unload_label, ignore_word_collides, is_local_model_url,
+    list_cached_models, load_config, local_file_url, local_model_path,
+    model_path_supports_rewrite_clarity, model_path_supports_wrong_word_fix,
+    normalize_ignore_words, normalize_model_url, partial_download_path, preset_for_filename,
+    preset_for_url, save_config, supports_rewrite_clarity, supports_wrong_word_fix, AppConfig,
+    CachedModelFile, ComputeMode, HotkeyBinding, IgnoreWordEntry, WindowState,
+    DIFF_POPUP_DISMISS_OPTIONS, IDLE_UNLOAD_OPTIONS, MODEL_PRESETS, MODEL_TIERS,
 };
 use crate::controller::{
     controller_loop, AppPhase, CtrlCmd, LastFixDiff, SharedState,
@@ -41,12 +42,12 @@ use crate::updater::{
     check_for_updates, download_update, ReleaseInfo, UpdateCheckOutcome, UpdateDownloadProgress,
 };
 use crate::widgets::{
-    apply_theme_visuals, card_frame, chip_button, draw_neutral_progress_bar, font_regular,
-    font_semibold, format_bytes, format_eta, format_speed, hairline_divider,
-    heading_with_subtitle, inline_switch_row, install_fonts, power_switch_row, primary_button,
-    render_hotkey_row, secondary_button, section_overline, segmented_tabs, settings_gear_button,
-    shorten_middle, status_pill, text_bold, text_regular, text_semibold, theme_switch,
-    HotkeyRowAction, ThemeColors,
+    apply_theme_visuals, card_frame, chip_button, collapsible_section_header,
+    draw_neutral_progress_bar, font_regular, font_semibold, format_bytes, format_eta,
+    format_speed, hairline_divider, heading_with_subtitle, inline_switch_row, install_fonts,
+    power_switch_row, primary_button, render_hotkey_row, secondary_button, section_overline,
+    segmented_tabs, settings_gear_button, shorten_middle, status_pill, text_bold, text_regular,
+    text_semibold, theme_switch, HotkeyRowAction, ThemeColors,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -419,6 +420,7 @@ pub struct KeyboardLlmApp {
     browsing_folder: Arc<AtomicBool>,
     settings_open: bool,
     settings_tab: SettingsTab,
+    show_custom_model_url: bool,
     confirm_delete_model: Option<PathBuf>,
     last_fix_copied: Option<(&'static str, Instant)>,
     history_index: usize,
@@ -618,6 +620,10 @@ impl KeyboardLlmApp {
             }
         }
 
+        let show_custom_model_url = norm_initial_url
+            .as_deref()
+            .is_some_and(|u| !is_local_model_url(u) && preset_for_url(Some(u)).is_none());
+
         let pending_start_minimized = config.start_minimized && shell.is_some();
 
         Self {
@@ -658,6 +664,7 @@ impl KeyboardLlmApp {
             browsing_folder: Arc::new(AtomicBool::new(false)),
             settings_open: false,
             settings_tab: SettingsTab::General,
+            show_custom_model_url,
             confirm_delete_model: None,
             last_fix_copied: None,
             history_index: 0,
@@ -1751,7 +1758,7 @@ impl KeyboardLlmApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(text_regular(
-                                        "CPU Weak supports Grammar Only",
+                                        "Qwen3.5-0.8B supports Grammar Only",
                                         11.0,
                                         theme.text_muted,
                                     ));
@@ -1777,7 +1784,7 @@ impl KeyboardLlmApp {
                         let wrong_word_hover = if model_supports_wrong_words {
                             "Fix spelling, grammar, obvious wrong muscle-memory words, and accidentally skipped missing words without rephrasing"
                         } else {
-                            "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
+                            "Disabled on Qwen3.5-0.8B — switch to Qwen3.5-4B, Gemma 4 E2B, Qwen3.5-2B, or a custom model to enable"
                         };
                         if chip_button(
                             ui,
@@ -1796,7 +1803,7 @@ impl KeyboardLlmApp {
                         let rewrite_hover = if model_supports_rewrite_clarity {
                             "Rewrite text for clarity, flow, and conciseness while keeping the original meaning"
                         } else {
-                            "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model to enable"
+                            "Disabled on Qwen3.5-0.8B — switch to Qwen3.5-4B, Gemma 4 E2B, Qwen3.5-2B, or a custom model to enable"
                         };
                         if chip_button(
                             ui,
@@ -4245,6 +4252,14 @@ impl KeyboardLlmApp {
             phase,
             AppPhase::Loading | AppPhase::Unloading | AppPhase::Fixing { .. }
         );
+        let is_on = phase.is_on();
+        let can_act = !is_downloading && !is_busy_loading && !doc_busy;
+        let storage_dir = self.current_storage_dir();
+        let active_path_opt = self.state.lock().unwrap().active_model_path.clone();
+        let cached_list: Vec<CachedModelFile> = self.file_cache.models().to_vec();
+        let preview_path = normalized_preview.map(|u| local_model_path(&storage_dir, u));
+        let is_custom_http = normalized_preview
+            .is_some_and(|u| !is_local_model_url(u) && preset_for_url(Some(u)).is_none());
 
         card_frame(theme).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4252,127 +4267,293 @@ impl KeyboardLlmApp {
 
             ui.horizontal(|ui| {
                 ui.label(heading_with_subtitle(
-                    "Model Download Link",
-                    "(Hugging Face GGUF)",
+                    "Curated Models",
+                    "(GGUF)",
                     14.5,
                     11.5,
                     theme,
                 ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cache_label = match cached_size {
-                        Some(sz) => format!("Cached · {}", format_bytes(sz)),
-                        None if part_size.is_some() => {
-                            format!("Partial · {}", format_bytes(part_size.unwrap()))
-                        }
-                        None => "Not downloaded".to_string(),
-                    };
-                    ui.label(text_regular(cache_label, 11.5, theme.text_muted));
+                    let active_or_selected = active_path_opt
+                        .as_deref()
+                        .and_then(|p| p.file_name().and_then(|s| s.to_str()))
+                        .map(|name| {
+                            preset_for_filename(name)
+                                .map(|p| p.name.to_string())
+                                .unwrap_or_else(|| shorten_middle(name, 22))
+                        })
+                        .or_else(|| {
+                            normalized_preview.map(|u| {
+                                preset_for_url(Some(u))
+                                    .map(|p| p.name.to_string())
+                                    .unwrap_or_else(|| shorten_middle(&display_model_name(u), 22))
+                            })
+                        });
+                    if let Some(name) = active_or_selected {
+                        let label = if is_on {
+                            format!("Active · {name}")
+                        } else {
+                            format!("Selected · {name}")
+                        };
+                        ui.label(text_regular(label, 11.5, theme.text_muted));
+                    }
                 });
             });
 
-            let resp = ui.add_enabled(
-                !is_downloading,
-                egui::TextEdit::singleline(&mut self.url_input)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("https://huggingface.co/.../model.gguf")
-                    .margin(egui::Margin::symmetric(8, 6)),
-            );
-            if resp.changed() {
-                *self.shared_url.lock().unwrap() = self.url_input.clone();
-                if let Ok(norm) = normalize_model_url(&self.url_input) {
-                    self.config.model_url = norm;
-                    self.mark_config_dirty(ctx);
-                }
-            }
-            if resp.lost_focus() {
-                self.flush_dirty_config(true);
-            }
-
-            if let Some(norm) = normalized_preview {
-                ui.label(text_regular(
-                    format!("File: {}", display_model_name(norm)),
-                    11.5,
-                    theme.text_muted,
-                ));
-            }
-
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-
-                let dl_label = if is_different_from_active {
-                    if cached_size.is_some() {
-                        "Switch Model"
-                    } else {
-                        "Download & Switch"
-                    }
-                } else if is_compute_changed {
-                    "Reload Model"
-                } else if cached_size.is_some() {
-                    "Model Ready"
-                } else if part_size.is_some() {
-                    "Resume Download"
-                } else {
-                    "Download Model"
-                };
-
-                let can_click_dl = !is_downloading
-                    && !is_busy_loading
-                    && !doc_busy
-                    && (cached_size.is_none() || is_different_from_active || is_compute_changed);
-
-                if primary_button(
-                    ui,
-                    theme,
-                    dl_label,
-                    can_click_dl,
-                    egui::vec2(130.0, 28.0),
-                    12.5,
-                )
-                .clicked()
-                {
-                    let url = self.url_input.clone();
-                    if let Ok(norm) = normalize_model_url(&url) {
-                        self.url_input = norm.clone();
-                        self.config.model_url = norm.clone();
-                        *self.shared_url.lock().unwrap() = norm;
-                        self.save_current_config();
-                    } else {
-                        self.flush_dirty_config(true);
-                    }
-                    let dir = self.current_storage_dir();
-                    let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
-                        self.url_input.clone(),
-                        dir,
-                        self.config.compute_mode,
+            for tier in MODEL_TIERS {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(text_semibold(tier.label(), 12.0, theme.text_primary));
+                    ui.label(text_regular(
+                        format!("· {}", tier.subtitle()),
+                        11.0,
+                        theme.text_muted,
                     ));
-                }
+                });
 
-                for preset in MODEL_PRESETS {
-                    let is_selected = normalized_preview == Some(preset.url);
-                    if chip_button(
-                        ui,
-                        theme,
-                        preset.label,
-                        is_selected,
-                        !is_downloading,
-                        egui::vec2(preset.min_width, 28.0),
-                        12.5,
-                    )
-                    .on_hover_text(preset.tooltip)
-                    .clicked()
-                        && self.url_input.trim() != preset.url
-                    {
-                        self.apply_model_url(preset.url);
-                        ctx.request_repaint();
-                    }
+                for preset in MODEL_PRESETS.iter().filter(|p| p.tier == tier) {
+                    let row_path = local_model_path(&storage_dir, preset.url);
+                    let row_part_path = partial_download_path(&row_path);
+                    let row_cached = cached_list
+                        .iter()
+                        .find(|m| !m.is_partial && m.path == row_path);
+                    let row_partial = cached_list
+                        .iter()
+                        .find(|m| m.is_partial && m.path == row_part_path);
+                    let row_is_active = is_on && active_path_opt.as_ref() == Some(&row_path);
+                    let row_is_selected = normalized_preview == Some(preset.url);
+                    let row_stroke = if row_is_active || (!is_on && row_is_selected) {
+                        theme.accent_border
+                    } else {
+                        theme.border_subtle
+                    };
+                    let row_fill = if row_is_active || (!is_on && row_is_selected) {
+                        theme.accent_soft
+                    } else {
+                        theme.bg_callout
+                    };
+
+                    let row_resp = egui::Frame::new()
+                        .fill(row_fill)
+                        .stroke(egui::Stroke::new(1.0_f32, row_stroke))
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(text_bold(
+                                            preset.name,
+                                            12.5,
+                                            theme.text_primary,
+                                        ));
+                                        ui.label(text_regular(
+                                            preset.size_label,
+                                            11.0,
+                                            theme.text_muted,
+                                        ));
+                                        if preset.is_default {
+                                            ui.label(text_semibold(
+                                                "Default",
+                                                10.5,
+                                                theme.accent_text,
+                                            ));
+                                        }
+                                        if preset.is_uncensored {
+                                            ui.label(text_regular(
+                                                "Uncensored",
+                                                10.5,
+                                                theme.text_muted,
+                                            ));
+                                        }
+                                        if !preset.supports_wrong_words {
+                                            ui.label(text_regular(
+                                                "Grammar only",
+                                                10.5,
+                                                theme.dot_busy,
+                                            ));
+                                        }
+                                        if row_cached.is_some() && !row_is_active {
+                                            ui.label(text_semibold(
+                                                "Cached",
+                                                10.5,
+                                                theme.dot_ready,
+                                            ));
+                                        } else if row_partial.is_some() {
+                                            ui.label(text_semibold(
+                                                "Partial",
+                                                10.5,
+                                                theme.dot_busy,
+                                            ));
+                                        }
+                                    });
+                                    ui.label(text_regular(
+                                        preset.tagline,
+                                        11.0,
+                                        theme.text_muted,
+                                    ));
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if row_is_active {
+                                            if is_compute_changed {
+                                                if ui
+                                                    .add_enabled(
+                                                        can_act,
+                                                        egui::Button::new(text_semibold(
+                                                            "Reload",
+                                                            11.5,
+                                                            theme.text_primary,
+                                                        ))
+                                                        .fill(theme.btn_sec_bg)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            theme.border_med,
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(6))
+                                                        .min_size(egui::vec2(64.0, 25.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let _ = self.ctrl_tx.send(
+                                                        CtrlCmd::DownloadModel(
+                                                            preset.url.to_string(),
+                                                            storage_dir.clone(),
+                                                            self.config.compute_mode,
+                                                        ),
+                                                    );
+                                                }
+                                            } else {
+                                                ui.label(text_semibold(
+                                                    "Active",
+                                                    11.5,
+                                                    theme.dot_ready,
+                                                ));
+                                            }
+                                        } else if !is_on
+                                            && row_is_selected
+                                            && row_cached.is_some()
+                                        {
+                                            ui.label(text_semibold(
+                                                "Selected",
+                                                11.5,
+                                                theme.text_muted,
+                                            ));
+                                        } else if row_cached.is_some() {
+                                            let lbl = if is_on { "Switch" } else { "Use" };
+                                            if ui
+                                                .add_enabled(
+                                                    can_act,
+                                                    egui::Button::new(text_semibold(
+                                                        lbl,
+                                                        11.5,
+                                                        theme.text_primary,
+                                                    ))
+                                                    .fill(theme.btn_sec_bg)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_med,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(62.0, 25.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.apply_model_url(preset.url);
+                                                if is_on {
+                                                    let _ = self.ctrl_tx.send(
+                                                        CtrlCmd::DownloadModel(
+                                                            preset.url.to_string(),
+                                                            storage_dir.clone(),
+                                                            self.config.compute_mode,
+                                                        ),
+                                                    );
+                                                } else {
+                                                    let mut s = self.state.lock().unwrap();
+                                                    s.notice =
+                                                        format!("Selected {} · Ready", preset.name);
+                                                    s.error = None;
+                                                }
+                                                ctx.request_repaint();
+                                            }
+                                        } else {
+                                            let (lbl, min_w) = if row_partial.is_some() {
+                                                ("Resume", 68.0)
+                                            } else if is_on {
+                                                ("Download & Switch", 120.0)
+                                            } else {
+                                                ("Download", 78.0)
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    can_act,
+                                                    egui::Button::new(text_semibold(
+                                                        lbl,
+                                                        11.5,
+                                                        theme.text_primary,
+                                                    ))
+                                                    .fill(theme.btn_sec_bg)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_med,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(6))
+                                                    .min_size(egui::vec2(min_w, 25.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.apply_model_url(preset.url);
+                                                let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
+                                                    preset.url.to_string(),
+                                                    storage_dir.clone(),
+                                                    self.config.compute_mode,
+                                                ));
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        })
+                        .response;
+                    row_resp.on_hover_text(preset.tooltip);
                 }
-            });
+            }
 
             ui.horizontal(|ui| {
                 ui.label(text_semibold("Compute", 13.0, theme.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let can_change_compute = !is_downloading && !is_busy_loading;
+
+                    if is_compute_changed
+                        && ui
+                            .add_enabled(
+                                can_act,
+                                egui::Button::new(text_semibold(
+                                    "Reload Model",
+                                    11.5,
+                                    theme.text_primary,
+                                ))
+                                .fill(theme.btn_sec_bg)
+                                .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .min_size(egui::vec2(92.0, 26.0)),
+                            )
+                            .clicked()
+                    {
+                        let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
+                            self.url_input.clone(),
+                            storage_dir.clone(),
+                            self.config.compute_mode,
+                        ));
+                    }
 
                     if chip_button(
                         ui,
@@ -4415,6 +4596,115 @@ impl KeyboardLlmApp {
                     }
                 });
             });
+
+            ui.add_space(2.0);
+            hairline_divider(ui, theme);
+            ui.add_space(2.0);
+
+            let custom_summary = if is_custom_http {
+                "Custom active"
+            } else {
+                "Optional"
+            };
+            if collapsible_section_header(
+                ui,
+                theme,
+                "Custom Hugging Face URL",
+                custom_summary,
+                self.show_custom_model_url,
+                true,
+            )
+            .clicked()
+            {
+                self.show_custom_model_url = !self.show_custom_model_url;
+            }
+
+            if self.show_custom_model_url {
+                let cache_label = match cached_size {
+                    Some(sz) => format!("Cached · {}", format_bytes(sz)),
+                    None if part_size.is_some() => {
+                        format!("Partial · {}", format_bytes(part_size.unwrap()))
+                    }
+                    None => "Not downloaded".to_string(),
+                };
+
+                let resp = ui.add_enabled(
+                    !is_downloading,
+                    egui::TextEdit::singleline(&mut self.url_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://huggingface.co/.../model.gguf")
+                        .margin(egui::Margin::symmetric(8, 6)),
+                );
+                if resp.changed() {
+                    *self.shared_url.lock().unwrap() = self.url_input.clone();
+                    if let Ok(norm) = normalize_model_url(&self.url_input) {
+                        self.config.model_url = norm;
+                        self.mark_config_dirty(ctx);
+                    }
+                }
+                if resp.lost_focus() {
+                    self.flush_dirty_config(true);
+                }
+
+                ui.horizontal(|ui| {
+                    if let Some(norm) = normalized_preview {
+                        ui.label(text_regular(
+                            format!("File: {}", display_model_name(norm)),
+                            11.5,
+                            theme.text_muted,
+                        ));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(text_regular(cache_label, 11.5, theme.text_muted));
+                    });
+                });
+
+                let dl_label = if is_different_from_active {
+                    if cached_size.is_some() {
+                        "Switch Model"
+                    } else {
+                        "Download & Switch"
+                    }
+                } else if is_compute_changed {
+                    "Reload Model"
+                } else if cached_size.is_some() {
+                    "Model Ready"
+                } else if part_size.is_some() {
+                    "Resume Download"
+                } else {
+                    "Download Model"
+                };
+
+                let can_click_dl = can_act
+                    && (cached_size.is_none() || is_different_from_active || is_compute_changed);
+
+                if primary_button(
+                    ui,
+                    theme,
+                    dl_label,
+                    can_click_dl,
+                    egui::vec2(140.0, 28.0),
+                    12.5,
+                )
+                .clicked()
+                {
+                    let url = self.url_input.clone();
+                    if let Ok(norm) = normalize_model_url(&url) {
+                        self.url_input = norm.clone();
+                        self.config.model_url = norm.clone();
+                        *self.shared_url.lock().unwrap() = norm;
+                        self.save_current_config();
+                    } else {
+                        self.flush_dirty_config(true);
+                    }
+                    let dir = self.current_storage_dir();
+                    let _ = self.ctrl_tx.send(CtrlCmd::DownloadModel(
+                        self.url_input.clone(),
+                        dir,
+                        self.config.compute_mode,
+                    ));
+                }
+            }
 
             ui.add_space(2.0);
             hairline_divider(ui, theme);
@@ -4524,8 +4814,6 @@ impl KeyboardLlmApp {
             });
 
             // Downloaded Models disk manager
-            let active_path_opt = self.state.lock().unwrap().active_model_path.clone();
-            let cached_list: Vec<CachedModelFile> = self.file_cache.models().to_vec();
             if !cached_list.is_empty() {
                 ui.add_space(2.0);
                 hairline_divider(ui, theme);
@@ -4550,7 +4838,8 @@ impl KeyboardLlmApp {
 
                 let mut delete_now: Option<PathBuf> = None;
                 for m in &cached_list {
-                    let is_active = active_path_opt.as_ref() == Some(&m.path);
+                    let is_active = is_on && active_path_opt.as_ref() == Some(&m.path);
+                    let is_selected = !is_on && !m.is_partial && preview_path.as_ref() == Some(&m.path);
                     let is_confirming = self.confirm_delete_model.as_ref() == Some(&m.path);
                     egui::Frame::new()
                         .fill(theme.bg_callout)
@@ -4574,6 +4863,8 @@ impl KeyboardLlmApp {
                                 ));
                                 if is_active {
                                     ui.label(text_semibold("Active", 11.0, theme.dot_ready));
+                                } else if is_selected {
+                                    ui.label(text_semibold("Selected", 11.0, theme.text_muted));
                                 } else if m.is_partial {
                                     ui.label(text_semibold("Partial", 11.0, theme.dot_busy));
                                 }
@@ -4621,34 +4912,91 @@ impl KeyboardLlmApp {
                                             {
                                                 self.confirm_delete_model = None;
                                             }
-                                        } else if ui
-                                            .add_enabled(
-                                                !is_downloading && !is_active,
-                                                egui::Button::new(text_regular(
-                                                    "Delete",
-                                                    11.0,
-                                                    if is_active {
-                                                        theme.text_subtle
+                                        } else {
+                                            if ui
+                                                .add_enabled(
+                                                    !is_downloading && !is_active,
+                                                    egui::Button::new(text_regular(
+                                                        "Delete",
+                                                        11.0,
+                                                        if is_active {
+                                                            theme.text_subtle
+                                                        } else {
+                                                            theme.text_muted
+                                                        },
+                                                    ))
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        theme.border_subtle,
+                                                    ))
+                                                    .corner_radius(egui::CornerRadius::same(5))
+                                                    .min_size(egui::vec2(54.0, 22.0)),
+                                                )
+                                                .on_hover_text(if is_active {
+                                                    "Unload the active model before deleting"
+                                                } else {
+                                                    "Delete cached file from disk"
+                                                })
+                                                .clicked()
+                                            {
+                                                self.confirm_delete_model = Some(m.path.clone());
+                                            }
+
+                                            if !m.is_partial && !is_active && !is_selected {
+                                                let use_lbl = if is_on { "Switch" } else { "Use" };
+                                                if ui
+                                                    .add_enabled(
+                                                        can_act,
+                                                        egui::Button::new(text_semibold(
+                                                            use_lbl,
+                                                            11.0,
+                                                            theme.text_primary,
+                                                        ))
+                                                        .fill(theme.btn_sec_bg)
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            theme.border_med,
+                                                        ))
+                                                        .corner_radius(egui::CornerRadius::same(5))
+                                                        .min_size(egui::vec2(52.0, 22.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let target_url = preset_for_filename(&m.file_name)
+                                                        .map(|p| p.url.to_string())
+                                                        .or_else(|| {
+                                                            normalized_preview
+                                                                .filter(|u| {
+                                                                    local_model_path(&storage_dir, u)
+                                                                        == m.path
+                                                                })
+                                                                .map(str::to_string)
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            local_file_url(&m.file_name)
+                                                        });
+                                                    self.apply_model_url(&target_url);
+                                                    if is_on {
+                                                        let _ = self.ctrl_tx.send(
+                                                            CtrlCmd::DownloadModel(
+                                                                target_url,
+                                                                storage_dir.clone(),
+                                                                self.config.compute_mode,
+                                                            ),
+                                                        );
                                                     } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
-                                                .fill(egui::Color32::TRANSPARENT)
-                                                .stroke(egui::Stroke::new(
-                                                    1.0_f32,
-                                                    theme.border_subtle,
-                                                ))
-                                                .corner_radius(egui::CornerRadius::same(5))
-                                                .min_size(egui::vec2(54.0, 22.0)),
-                                            )
-                                            .on_hover_text(if is_active {
-                                                "Unload the active model before deleting"
-                                            } else {
-                                                "Delete cached file from disk"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.confirm_delete_model = Some(m.path.clone());
+                                                        let disp = preset_for_filename(&m.file_name)
+                                                            .map(|p| p.name)
+                                                            .unwrap_or(m.file_name.as_str());
+                                                        let mut s = self.state.lock().unwrap();
+                                                        s.notice =
+                                                            format!("Selected {disp} · Ready");
+                                                        s.error = None;
+                                                    }
+                                                    ctx.request_repaint();
+                                                }
+                                            }
                                         }
                                     },
                                 );
@@ -5511,8 +5859,8 @@ impl eframe::App for KeyboardLlmApp {
                                                     preset_for_url(normalized_preview.as_deref())
                                                 {
                                                     format!(
-                                                        "Download the {} model ({}) from Hugging Face to load into memory and start fixing text.",
-                                                        preset.label, preset.summary
+                                                        "Download {} ({}) from Hugging Face to load into memory and start fixing text.",
+                                                        preset.name, preset.summary
                                                     )
                                                 } else {
                                                     "Download the selected GGUF model from Hugging Face to load into memory and start fixing text."
@@ -5823,7 +6171,7 @@ impl eframe::App for KeyboardLlmApp {
                             let wrong_word_hover = if model_supports_wrong_words {
                                 "Uses sentence context to fix muscle-memory wrong words, homophones, and accidentally skipped missing words without rephrasing"
                             } else {
-                                "Disabled on CPU Weak (0.8B) — switch to GPU (4B), CPU Strong (2B), or a custom model in Settings to enable"
+                                "Disabled on Qwen3.5-0.8B — switch to Qwen3.5-4B, Gemma 4 E2B, Qwen3.5-2B, or a custom model in Settings to enable"
                             };
                             let wrong_word_resp = inline_switch_row(
                                 ui,
@@ -5897,9 +6245,14 @@ impl eframe::App for KeyboardLlmApp {
                                 let model_short = if let Some(preset) =
                                     preset_for_url(normalized_preview.as_deref())
                                 {
-                                    preset.label.to_string()
+                                    preset.name.to_string()
                                 } else if let Some(norm) = normalized_preview.as_deref() {
-                                    shorten_middle(&display_model_name(norm), 22)
+                                    let fname = display_model_name(norm);
+                                    if let Some(preset) = preset_for_filename(&fname) {
+                                        preset.name.to_string()
+                                    } else {
+                                        shorten_middle(&fname, 22)
+                                    }
                                 } else {
                                     "Custom model".to_string()
                                 };
