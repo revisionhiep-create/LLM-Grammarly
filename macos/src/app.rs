@@ -5037,35 +5037,32 @@ impl KeyboardLlmApp {
         was_recording_hotkey: bool,
     ) {
         let screen = ctx.screen_rect();
-        let backdrop_alpha = if self.config.dark_mode { 145 } else { 90 };
-        let modal_w = (screen.width() - 32.0).clamp(380.0, 560.0);
-        let modal_h = (screen.height() - 40.0).clamp(360.0, 620.0);
+        let outer_pad: i8 = 16;
+        let inner_size = settings_inner_size(screen, outer_pad);
         let mut should_close = false;
 
         let modal_id = egui::Id::new("settings_modal");
+        let modal_area = egui::Area::new(modal_id)
+            .kind(egui::UiKind::Modal)
+            .sense(egui::Sense::hover())
+            .fixed_pos(screen.min)
+            .constrain_to(screen)
+            .order(egui::Order::Middle)
+            .interactable(true);
         let modal_frame = egui::Frame::new()
             .fill(theme.bg_window)
-            .stroke(egui::Stroke::new(1.0_f32, theme.border_med))
-            .corner_radius(egui::CornerRadius::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 2,
-                color: egui::Color32::from_black_alpha(if self.config.dark_mode {
-                    150
-                } else {
-                    65
-                }),
-            })
-            .inner_margin(egui::Margin::same(14));
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::ZERO)
+            .shadow(egui::Shadow::NONE)
+            .inner_margin(egui::Margin::same(outer_pad));
 
         let modal_resp = egui::Modal::new(modal_id)
-            .area(egui::Modal::default_area(modal_id).order(egui::Order::Middle))
-            .backdrop_color(egui::Color32::from_black_alpha(backdrop_alpha))
+            .area(modal_area)
+            .backdrop_color(theme.bg_window)
             .frame(modal_frame)
             .show(ctx, |ui| {
-                ui.set_width(modal_w);
-                ui.set_height(modal_h);
+                ui.set_width(inner_size.x);
+                ui.set_height(inner_size.y);
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
 
                 ui.horizontal(|ui| {
@@ -5130,7 +5127,7 @@ impl KeyboardLlmApp {
                     }
                 }
 
-                let body_h = ui.available_height().max(180.0);
+                let body_h = ui.available_height().max(1.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
                     match self.settings_tab {
                         SettingsTab::IgnoreWords => {
@@ -5185,14 +5182,12 @@ impl KeyboardLlmApp {
                 });
             });
 
-        let backdrop_clicked =
-            modal_resp.backdrop_response.clicked() && !modal_resp.any_popup_open;
         let esc_close = !was_recording_hotkey
             && modal_resp.is_top_modal
             && !modal_resp.any_popup_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
-        if should_close || backdrop_clicked || esc_close {
+        if should_close || esc_close {
             self.close_settings();
         }
     }
@@ -5293,6 +5288,15 @@ impl KeyboardLlmApp {
             self.execute_pending_doc_action(action, ctx);
         }
     }
+}
+
+/// Computes the inner Settings content size so the panel fills the full window.
+fn settings_inner_size(screen: egui::Rect, outer_pad: i8) -> egui::Vec2 {
+    let pad = f32::from(outer_pad) * 2.0;
+    egui::vec2(
+        (screen.width() - pad).max(1.0),
+        (screen.height() - pad).max(1.0),
+    )
 }
 
 pub fn parse_ignore_words_input(raw: &str) -> Vec<String> {
@@ -6361,5 +6365,20 @@ mod tests {
     fn parse_ignore_words_input_splits_commas_and_newlines() {
         let parsed = parse_ignore_words_input("ShadowFox, corpa\nLiddobot, ,  multi word \n");
         assert_eq!(parsed, vec!["ShadowFox", "corpa", "Liddobot", "multi word"]);
+    }
+
+    #[test]
+    fn settings_inner_size_stretches_to_full_window() {
+        let small =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 520.0));
+        assert_eq!(settings_inner_size(small, 16), egui::vec2(428.0, 488.0));
+
+        let wide =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        assert_eq!(settings_inner_size(wide, 16), egui::vec2(1888.0, 1048.0));
+
+        let tiny =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(10.0, 10.0));
+        assert_eq!(settings_inner_size(tiny, 16), egui::vec2(1.0, 1.0));
     }
 }
