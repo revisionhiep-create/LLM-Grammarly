@@ -20,94 +20,10 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.tag == '' }}
 
 jobs:
-  build-macos:
-    name: Build macOS (${{ matrix.arch }})
+  build-and-release:
+    name: Build & Package macOS Universal
+    runs-on: macos-15-intel
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            arch: arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain (${{ matrix.target }})
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo & CMake artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: macos -> target
-          prefix-key: macos-${{ matrix.arch }}-no-openssl
-
-      - name: Ensure CMake is installed
-        run: |
-          command -v cmake >/dev/null 2>&1 || brew install cmake
-
-      - name: Run unit tests (${{ matrix.target }})
-        working-directory: macos
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
-          CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
-          GGML_METAL_EMBED_LIBRARY: "ON"
-          GGML_NATIVE: "OFF"
-        run: cargo test --target ${{ matrix.target }}
-
-      - name: Build release binary & iconset (${{ matrix.target }})
-        working-directory: macos
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
-          CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
-          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
-          GGML_METAL_EMBED_LIBRARY: "ON"
-          GGML_NATIVE: "OFF"
-          MACOS_ICONSET_DIR: ${{ runner.temp }}/AppIcon.iconset
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Verify self-containment (no non-system dylibs)
-        run: |
-          BIN="macos/target/${{ matrix.target }}/release/LLM-Grammarly"
-          echo "=== Dynamic library dependencies for $BIN ==="
-          otool -L "$BIN"
-          NON_SYS=$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)
-          if [ -n "$NON_SYS" ]; then
-            echo "ERROR: Non-system dynamic library dependencies found:"
-            echo "$NON_SYS"
-            exit 1
-          fi
-
-      - name: Upload macOS binary (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-bin-${{ matrix.arch }}
-          path: macos/target/${{ matrix.target }}/release/LLM-Grammarly
-          if-no-files-found: error
-
-      - name: Upload generated AppIcon.iconset
-        if: matrix.arch == 'arm64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-iconset
-          path: ${{ runner.temp }}/AppIcon.iconset
-          if-no-files-found: error
-
-  package-and-release:
-    name: Package Universal .app & .dmg
-    needs: build-macos
-    runs-on: macos-15
-    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -116,14 +32,86 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - name: Install Rust toolchain (x86_64 + aarch64)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          path: dist
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Cache Cargo & CMake artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: macos -> target
+          prefix-key: macos-universal-intel-cross
+
+      - name: Ensure CMake is installed
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Run unit tests (x86_64-apple-darwin)
+        working-directory: macos
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_ARCHITECTURES: "x86_64"
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
+          GGML_METAL_EMBED_LIBRARY: "ON"
+          GGML_NATIVE: "OFF"
+        run: cargo test --target x86_64-apple-darwin
+
+      - name: Build release binary (x86_64-apple-darwin)
+        working-directory: macos
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_ARCHITECTURES: "x86_64"
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
+          GGML_METAL_EMBED_LIBRARY: "ON"
+          GGML_NATIVE: "OFF"
+        run: cargo build --release --target x86_64-apple-darwin
+
+      - name: Build release binary & iconset (aarch64-apple-darwin)
+        working-directory: macos
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "12.0"
+          CMAKE_OSX_ARCHITECTURES: "arm64"
+          CMAKE_DISABLE_FIND_PACKAGE_OpenSSL: "ON"
+          GGML_METAL_EMBED_LIBRARY: "ON"
+          GGML_NATIVE: "OFF"
+          MACOS_ICONSET_DIR: ${{ runner.temp }}/AppIcon.iconset
+        run: |
+          set -euo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          cargo build --release --target aarch64-apple-darwin
+
+      - name: Verify architectures & self-containment (no non-system dylibs)
+        run: |
+          set -euo pipefail
+          X86_BIN="macos/target/x86_64-apple-darwin/release/LLM-Grammarly"
+          ARM_BIN="macos/target/aarch64-apple-darwin/release/LLM-Grammarly"
+
+          X86_ARCHS="$(lipo -archs "$X86_BIN")"
+          ARM_ARCHS="$(lipo -archs "$ARM_BIN")"
+          echo "x86_64 binary archs: $X86_ARCHS"
+          echo "arm64 binary archs:  $ARM_ARCHS"
+          [ "$X86_ARCHS" = "x86_64" ] || { echo "ERROR: expected x86_64, got $X86_ARCHS"; exit 1; }
+          [ "$ARM_ARCHS" = "arm64" ] || { echo "ERROR: expected arm64, got $ARM_ARCHS"; exit 1; }
+
+          for BIN in "$X86_BIN" "$ARM_BIN"; do
+            echo "=== Dynamic library dependencies for $BIN ==="
+            otool -L "$BIN"
+            NON_SYS=$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/)' || true)
+            if [ -n "$NON_SYS" ]; then
+              echo "ERROR: Non-system dynamic library dependencies found in $BIN:"
+              echo "$NON_SYS"
+              exit 1
+            fi
+          done
 
       - name: Create Universal .app bundle, sign, smoke-test & build .dmg
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          ICONSET_DIR: ${{ runner.temp }}/AppIcon.iconset
         run: |
           set -euo pipefail
 
@@ -146,12 +134,12 @@ jobs:
           echo "Packaging LLM-Grammarly.app version: $APP_VERSION"
 
           APP_DIR="LLM-Grammarly.app"
-          rm -rf "$APP_DIR" dmg_stage "LLM-Grammarly-macOS.dmg" "dist/AppIcon.iconset"
+          rm -rf "$APP_DIR" dmg_stage "LLM-Grammarly-macOS.dmg"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
           lipo -create \
-            "dist/macos-bin-arm64/LLM-Grammarly" \
-            "dist/macos-bin-x86_64/LLM-Grammarly" \
+            "macos/target/aarch64-apple-darwin/release/LLM-Grammarly" \
+            "macos/target/x86_64-apple-darwin/release/LLM-Grammarly" \
             -output "$APP_DIR/Contents/MacOS/LLM-Grammarly"
           chmod +x "$APP_DIR/Contents/MacOS/LLM-Grammarly"
 
@@ -159,9 +147,7 @@ jobs:
           lipo -info "$APP_DIR/Contents/MacOS/LLM-Grammarly"
           otool -L "$APP_DIR/Contents/MacOS/LLM-Grammarly"
 
-          # iconutil requires the input directory name to end with .iconset
-          mv "dist/macos-iconset" "dist/AppIcon.iconset"
-          iconutil -c icns "dist/AppIcon.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+          iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
