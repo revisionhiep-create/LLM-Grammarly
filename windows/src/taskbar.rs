@@ -123,8 +123,20 @@ fn format_tray_tip(
         }
         TaskbarProgress::Indeterminate if is_busy => "LLM Grammarly — Loading...".to_string(),
         _ if is_busy => "LLM Grammarly — Working...".to_string(),
-        _ if is_standby => format!("LLM Grammarly — Standby ({hotkey_label} to wake)"),
-        _ if is_on => format!("LLM Grammarly — On ({hotkey_label})"),
+        _ if is_standby => {
+            if hotkey_label.is_empty() {
+                "LLM Grammarly — Standby".to_string()
+            } else {
+                format!("LLM Grammarly — Standby ({hotkey_label} to wake)")
+            }
+        }
+        _ if is_on => {
+            if hotkey_label.is_empty() {
+                "LLM Grammarly — On".to_string()
+            } else {
+                format!("LLM Grammarly — On ({hotkey_label})")
+            }
+        }
         _ => "LLM Grammarly — Off".to_string(),
     }
 }
@@ -1286,6 +1298,14 @@ mod tests {
         assert_eq!(
             format_tray_tip(false, false, true, "F8", TaskbarProgress::None),
             "LLM Grammarly — Standby (F8 to wake)"
+        );
+        assert_eq!(
+            format_tray_tip(true, false, false, "", TaskbarProgress::None),
+            "LLM Grammarly — On"
+        );
+        assert_eq!(
+            format_tray_tip(false, false, true, "", TaskbarProgress::None),
+            "LLM Grammarly — Standby"
         );
         assert_eq!(
             format_tray_tip(false, true, false, "F8", TaskbarProgress::Indeterminate),

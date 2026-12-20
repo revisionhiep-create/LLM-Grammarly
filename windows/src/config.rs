@@ -388,7 +388,7 @@ pub struct AppConfig {
     pub model_url: String,
     pub model_dir: Option<String>,
     pub compute_mode: ComputeMode,
-    pub hotkey: HotkeyBinding,
+    pub hotkey: Option<HotkeyBinding>,
     pub fix_wrong_words: bool,
     pub toggle_power_hotkey: Option<HotkeyBinding>,
     pub rewrite_hotkey: Option<HotkeyBinding>,
@@ -415,7 +415,7 @@ impl Default for AppConfig {
             model_url: DEFAULT_MODEL_URL.to_string(),
             model_dir: None,
             compute_mode: ComputeMode::Auto,
-            hotkey: HotkeyBinding::default(),
+            hotkey: Some(HotkeyBinding::default()),
             fix_wrong_words: false,
             toggle_power_hotkey: None,
             rewrite_hotkey: None,
@@ -494,6 +494,34 @@ pub fn fallback_backup_dir() -> PathBuf {
     }
 }
 
+fn parse_config_str(raw: &str) -> AppConfig {
+    let mut cfg: AppConfig = serde_json::from_str(raw).unwrap_or_default();
+    if cfg.model_url.trim().is_empty() {
+        cfg.model_url = DEFAULT_MODEL_URL.to_string();
+    }
+    if let Some(hk) = cfg.hotkey {
+        if !hk.is_valid() {
+            cfg.hotkey = Some(HotkeyBinding::default());
+        }
+    }
+    if let Some(hk) = cfg.toggle_power_hotkey {
+        if !hk.is_valid() || Some(hk) == cfg.hotkey {
+            cfg.toggle_power_hotkey = None;
+        }
+    }
+    if let Some(hk) = cfg.rewrite_hotkey {
+        if !hk.is_valid() || Some(hk) == cfg.hotkey || Some(hk) == cfg.toggle_power_hotkey {
+            cfg.rewrite_hotkey = None;
+        }
+    }
+    if cfg.idle_unload_minutes > 240 {
+        cfg.idle_unload_minutes = 240;
+    }
+    cfg.backup_keep_count = cfg.backup_keep_count.clamp(1, 500);
+    cfg.ignore_words = normalize_ignore_words(cfg.ignore_words);
+    cfg
+}
+
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     let raw = match fs::read_to_string(&path) {
@@ -506,29 +534,7 @@ pub fn load_config() -> AppConfig {
             s
         }
     };
-    let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_default();
-    if cfg.model_url.trim().is_empty() {
-        cfg.model_url = DEFAULT_MODEL_URL.to_string();
-    }
-    if !cfg.hotkey.is_valid() {
-        cfg.hotkey = HotkeyBinding::default();
-    }
-    if let Some(hk) = cfg.toggle_power_hotkey {
-        if !hk.is_valid() || hk == cfg.hotkey {
-            cfg.toggle_power_hotkey = None;
-        }
-    }
-    if let Some(hk) = cfg.rewrite_hotkey {
-        if !hk.is_valid() || hk == cfg.hotkey || Some(hk) == cfg.toggle_power_hotkey {
-            cfg.rewrite_hotkey = None;
-        }
-    }
-    if cfg.idle_unload_minutes > 240 {
-        cfg.idle_unload_minutes = 240;
-    }
-    cfg.backup_keep_count = cfg.backup_keep_count.clamp(1, 500);
-    cfg.ignore_words = normalize_ignore_words(cfg.ignore_words);
-    cfg
+    parse_config_str(&raw)
 }
 
 pub fn save_config_to_path(path: &Path, cfg: &AppConfig) -> Result<()> {
@@ -1322,5 +1328,48 @@ mod tests {
         assert!(keep.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fix_hotkey_unbind_roundtrips_and_preserves_legacy_compat() {
+        let def = AppConfig::default();
+        assert_eq!(def.hotkey, Some(HotkeyBinding::default()));
+
+        // Missing hotkey field falls back to default binding.
+        let missing = parse_config_str("{}");
+        assert_eq!(missing.hotkey, Some(HotkeyBinding::default()));
+
+        // Legacy object format deserializes as Some(binding).
+        let legacy = parse_config_str(
+            r#"{"hotkey":{"ctrl":true,"alt":false,"shift":true,"win":false,"vk":71}}"#,
+        );
+        assert_eq!(
+            legacy.hotkey,
+            Some(HotkeyBinding {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                win: false,
+                vk: 0x47,
+            })
+        );
+
+        // Explicit null roundtrips as unbound (None) and lets aux hotkeys claim the default key.
+        let mut unbound_cfg = AppConfig::default();
+        unbound_cfg.hotkey = None;
+        unbound_cfg.rewrite_hotkey = Some(HotkeyBinding::default());
+        let encoded = serde_json::to_string(&unbound_cfg).unwrap();
+        let parsed = parse_config_str(&encoded);
+        assert_eq!(parsed.hotkey, None);
+        assert_eq!(parsed.rewrite_hotkey, Some(HotkeyBinding::default()));
+
+        // Invalid Fix hotkey falls back to default (and clears colliding aux hotkeys).
+        let invalid_json = format!(
+            r#"{{"hotkey":{{"ctrl":false,"alt":false,"shift":false,"win":false,"vk":65}},"toggle_power_hotkey":{}}}"#,
+            serde_json::to_string(&HotkeyBinding::default()).unwrap()
+        );
+        let sanitized = parse_config_str(&invalid_json);
+        assert_eq!(sanitized.hotkey, Some(HotkeyBinding::default()));
+        assert_eq!(sanitized.toggle_power_hotkey, None);
     }
 }

@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Result};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,7 @@ pub enum HotkeyEvent {
 
 enum HotkeyCmd {
     Enable {
-        binding: HotkeyBinding,
+        binding: Option<HotkeyBinding>,
         reply: Sender<Result<()>>,
     },
     Disable {
@@ -127,9 +127,14 @@ enum LoopMsg {
     Triggered(u32),
 }
 
-extern "C" fn on_carbon_hotkey(hotkey_id: u32, user_data: *mut c_void) {
-    if !user_data.is_null() {
-        let tx = unsafe { &*(user_data as *const Sender<LoopMsg>) };
+static HOTKEY_TX: Mutex<Option<Sender<LoopMsg>>> = Mutex::new(None);
+
+extern "C" fn on_carbon_hotkey(hotkey_id: u32, _user_data: *mut c_void) {
+    let tx = HOTKEY_TX
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    if let Some(tx) = tx {
         let _ = tx.send(LoopMsg::Triggered(hotkey_id));
     }
 }
@@ -152,18 +157,20 @@ impl HotkeyController {
         notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<LoopMsg>();
-        let cb_tx_ptr = Box::into_raw(Box::new(cmd_tx.clone())) as *mut c_void;
+        if let Ok(mut guard) = HOTKEY_TX.lock() {
+            *guard = Some(cmd_tx.clone());
+        }
 
         // Called on the AppKit main thread inside KeyboardLlmApp::new.
-        let ok = unsafe { macos_hotkey_init(on_carbon_hotkey, cb_tx_ptr) };
+        let ok = unsafe { macos_hotkey_init(on_carbon_hotkey, std::ptr::null_mut()) };
         if !ok {
-            unsafe {
-                drop(Box::from_raw(cb_tx_ptr as *mut Sender<LoopMsg>));
+            if let Ok(mut guard) = HOTKEY_TX.lock() {
+                *guard = None;
             }
             bail!("Failed to initialize macOS Carbon hotkey handler");
         }
 
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("hotkey-loop".to_string())
             .spawn(move || {
                 hotkey_thread(
@@ -177,8 +184,18 @@ impl HotkeyController {
                     llm,
                     notify,
                 )
-            })
-            .map_err(|e| anyhow!("Failed to spawn hotkey thread: {e}"))?;
+            }) {
+            Ok(j) => j,
+            Err(e) => {
+                if let Ok(mut guard) = HOTKEY_TX.lock() {
+                    *guard = None;
+                }
+                unsafe {
+                    macos_hotkey_shutdown();
+                }
+                bail!("Failed to spawn hotkey thread: {e}");
+            }
+        };
 
         Ok(Self {
             cmd_tx,
@@ -186,16 +203,20 @@ impl HotkeyController {
         })
     }
 
-    pub fn enable(&self, binding: HotkeyBinding) -> Result<()> {
-        if !binding.is_valid() {
-            bail!("Invalid hotkey binding: {}", binding.display_label());
+    pub fn enable(&self, binding: Option<HotkeyBinding>) -> Result<()> {
+        if let Some(b) = binding {
+            if !b.is_valid() {
+                bail!("Invalid hotkey binding: {}", b.display_label());
+            }
         }
         let (tx, rx) = mpsc::channel();
         self.cmd_tx
             .send(LoopMsg::Cmd(HotkeyCmd::Enable { binding, reply: tx }))
             .map_err(|_| anyhow!("Hotkey thread stopped"))?;
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| anyhow!("Timed out enabling {} hotkey", binding.display_label()))?
+        rx.recv_timeout(Duration::from_secs(3)).map_err(|_| match binding {
+            Some(b) => anyhow!("Timed out enabling {} hotkey", b.display_label()),
+            None => anyhow!("Timed out clearing Fix hotkey"),
+        })?
     }
 
     pub fn set_toggle_power(&self, binding: Option<HotkeyBinding>) -> Result<()> {
@@ -241,6 +262,9 @@ impl HotkeyController {
     }
 
     pub fn shutdown(&mut self) {
+        if let Ok(mut guard) = HOTKEY_TX.lock() {
+            *guard = None;
+        }
         let _ = self.cmd_tx.send(LoopMsg::Cmd(HotkeyCmd::Quit));
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -390,7 +414,7 @@ fn hotkey_thread(
     llm: Arc<LlmHandle>,
     notify: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
 ) {
-    let mut active_binding = HotkeyBinding::default();
+    let mut active_binding: Option<HotkeyBinding> = None;
     let mut active_rewrite_binding: Option<HotkeyBinding> = None;
     let in_progress = Arc::new(AtomicBool::new(false));
     let mut last_fix_trigger: Option<Instant> = None;
@@ -400,9 +424,18 @@ fn hotkey_thread(
         match msg {
             LoopMsg::Cmd(cmd) => match cmd {
                 HotkeyCmd::Enable { binding, reply } => {
-                    let res = register_mac_hotkey(HOTKEY_FIX_ID, None, binding).map(|()| {
-                        active_binding = binding;
-                    });
+                    let res = match binding {
+                        Some(b) => register_mac_hotkey(HOTKEY_FIX_ID, None, b).map(|()| {
+                            active_binding = Some(b);
+                        }),
+                        None => {
+                            unsafe {
+                                macos_hotkey_unregister(HOTKEY_FIX_ID);
+                            }
+                            active_binding = None;
+                            Ok(())
+                        }
+                    };
                     let _ = reply.send(res);
                 }
                 HotkeyCmd::Disable { reply } => {
@@ -410,6 +443,8 @@ fn hotkey_thread(
                         macos_hotkey_unregister(HOTKEY_FIX_ID);
                         macos_hotkey_unregister(HOTKEY_REWRITE_ID);
                     }
+                    active_binding = None;
+                    active_rewrite_binding = None;
                     let _ = reply.send(());
                 }
                 HotkeyCmd::SetTogglePower { binding, reply } => {
@@ -469,6 +504,13 @@ fn hotkey_thread(
                             ));
                             continue;
                         }
+                        let Some(binding) = (if is_rewrite {
+                            active_rewrite_binding
+                        } else {
+                            active_binding
+                        }) else {
+                            continue;
+                        };
                         if let Some(prev) = last_fix_trigger {
                             if now.duration_since(prev) < Duration::from_millis(400) {
                                 continue;
@@ -483,11 +525,6 @@ fn hotkey_thread(
                         last_fix_trigger = Some(now);
 
                         let guard = InProgressGuard(Arc::clone(&in_progress));
-                        let binding = if is_rewrite {
-                            active_rewrite_binding.unwrap_or(active_binding)
-                        } else {
-                            active_binding
-                        };
                         let prompt_mode = if is_rewrite {
                             PromptMode::RewriteClarity
                         } else if fix_wrong_words.load(Ordering::Relaxed)

@@ -389,7 +389,7 @@ pub struct KeyboardLlmApp {
     shared_url: Arc<Mutex<String>>,
     shared_dir: Arc<Mutex<PathBuf>>,
     shared_compute_mode: Arc<Mutex<ComputeMode>>,
-    shared_hotkey: Arc<Mutex<HotkeyBinding>>,
+    shared_hotkey: Arc<Mutex<Option<HotkeyBinding>>>,
     shared_fix_wrong_words: Arc<AtomicBool>,
     shared_model_supports_wrong_words: Arc<AtomicBool>,
     shared_model_supports_rewrite_clarity: Arc<AtomicBool>,
@@ -424,6 +424,7 @@ pub struct KeyboardLlmApp {
     confirm_delete_model: Option<PathBuf>,
     last_fix_copied: Option<(&'static str, Instant)>,
     history_index: usize,
+    cached_fix_history: VecDeque<LastFixDiff>,
     seen_history_version: u64,
     active_tab: ActiveTab,
     doc_state: DocReviewUiState,
@@ -513,7 +514,10 @@ impl KeyboardLlmApp {
             let ctx_shell = cc.egui_ctx.clone();
             ShellBridge::install(
                 hwnd_raw,
-                config.hotkey.display_label(),
+                config
+                    .hotkey
+                    .map(|b| b.display_label())
+                    .unwrap_or_default(),
                 Arc::new(move |cmd| {
                     let msg = match cmd {
                         ShellCommand::ToggleOnOff => CtrlCmd::ToggleOnOff,
@@ -666,6 +670,7 @@ impl KeyboardLlmApp {
             confirm_delete_model: None,
             last_fix_copied: None,
             history_index: 0,
+            cached_fix_history: VecDeque::new(),
             seen_history_version: 0,
             active_tab: ActiveTab::LiveFix,
             doc_state,
@@ -757,9 +762,17 @@ impl KeyboardLlmApp {
 
     fn poll_update_events(&mut self, ctx: &egui::Context) {
         let mut drained = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = self.update_state.rx.as_ref() {
-            while let Ok(evt) = rx.try_recv() {
-                drained.push(evt);
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => drained.push(evt),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for evt in drained {
@@ -829,6 +842,25 @@ impl KeyboardLlmApp {
                         }
                     }
                 }
+            }
+        }
+        if disconnected && self.update_state.rx.is_some() {
+            self.update_state.rx = None;
+            self.update_state.cancel = None;
+            match &self.update_state.phase {
+                UpdatePhase::Checking => {
+                    self.update_state.phase = UpdatePhase::Error {
+                        message: "Update check stopped unexpectedly".to_string(),
+                        retry_info: None,
+                    };
+                }
+                UpdatePhase::Downloading { info, .. } => {
+                    self.update_state.phase = UpdatePhase::Error {
+                        message: "Update download stopped unexpectedly".to_string(),
+                        retry_info: Some(info.clone()),
+                    };
+                }
+                _ => {}
             }
         }
         if matches!(
@@ -943,10 +975,33 @@ impl KeyboardLlmApp {
             self.hotkey_hint = None;
         } else {
             self.recording_hotkey = Some(target);
-            self.hotkey_hint = Some("Use Ctrl, Alt, or Shift + key, or F1–F12".to_string());
+            self.hotkey_hint = Some(
+                "Use Ctrl, Alt, or Shift + key, F1–F12, or Backspace to unbind".to_string(),
+            );
         }
         self.shared_recording
             .store(self.recording_hotkey.is_some(), Ordering::Relaxed);
+    }
+
+    fn unbind_hotkey(&mut self, target: HotkeyTarget) {
+        match target {
+            HotkeyTarget::Fix => {
+                self.config.hotkey = None;
+                *self.shared_hotkey.lock().unwrap() = None;
+                self.save_current_config();
+                let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(None));
+            }
+            HotkeyTarget::TogglePower => {
+                self.config.toggle_power_hotkey = None;
+                self.save_current_config();
+                let _ = self.ctrl_tx.send(CtrlCmd::UpdateTogglePowerHotkey(None));
+            }
+            HotkeyTarget::Rewrite => {
+                self.config.rewrite_hotkey = None;
+                self.save_current_config();
+                let _ = self.ctrl_tx.send(CtrlCmd::UpdateRewriteHotkey(None));
+            }
+        }
     }
 
     fn find_hotkey_conflict(
@@ -955,7 +1010,7 @@ impl KeyboardLlmApp {
         candidate: HotkeyBinding,
     ) -> Option<&'static str> {
         let existing: [(HotkeyTarget, &'static str, Option<HotkeyBinding>); 3] = [
-            (HotkeyTarget::Fix, "Fix", Some(self.config.hotkey)),
+            (HotkeyTarget::Fix, "Fix", self.config.hotkey),
             (
                 HotkeyTarget::TogglePower,
                 "On / Off",
@@ -999,6 +1054,19 @@ impl KeyboardLlmApp {
                     self.hotkey_hint = None;
                     return;
                 }
+                if key == egui::Key::Backspace
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.command
+                    && !modifiers.mac_cmd
+                {
+                    self.recording_hotkey = None;
+                    self.shared_recording.store(false, Ordering::Relaxed);
+                    self.hotkey_hint = None;
+                    self.unbind_hotkey(target);
+                    return;
+                }
                 if let Some(vk) = egui_key_to_vk(key) {
                     let candidate = HotkeyBinding {
                         ctrl: modifiers.ctrl,
@@ -1022,10 +1090,10 @@ impl KeyboardLlmApp {
                     self.hotkey_hint = None;
                     match target {
                         HotkeyTarget::Fix => {
-                            self.config.hotkey = candidate;
-                            *self.shared_hotkey.lock().unwrap() = candidate;
+                            self.config.hotkey = Some(candidate);
+                            *self.shared_hotkey.lock().unwrap() = Some(candidate);
                             self.save_current_config();
-                            let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(candidate));
+                            let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(Some(candidate)));
                         }
                         HotkeyTarget::TogglePower => {
                             self.config.toggle_power_hotkey = Some(candidate);
@@ -3351,7 +3419,8 @@ impl KeyboardLlmApp {
         is_on: bool,
         is_standby: bool,
         cached_model: bool,
-    ) {
+    ) -> bool {
+        let mut cleared_history = false;
         let total_hist = history.len();
         if total_hist > 0 {
             self.history_index = self.history_index.min(total_hist - 1);
@@ -3428,6 +3497,7 @@ impl KeyboardLlmApp {
                             self.state.lock().unwrap().clear_fix_history();
                             self.history_index = 0;
                             self.last_fix_copied = None;
+                            cleared_history = true;
                         }
 
                         let fixed_lbl = if active_copy == Some("fixed") {
@@ -3547,20 +3617,47 @@ impl KeyboardLlmApp {
                             );
                         } else {
                             let hint = if is_on {
-                                format!(
-                                    "Press {} in any app to fix your text — your full word diff will appear here.",
-                                    self.config.hotkey.display_label()
-                                )
+                                if let Some(hk) = self.config.hotkey {
+                                    format!(
+                                        "Press {} in any app to fix your text — your full word diff will appear here.",
+                                        hk.display_label()
+                                    )
+                                } else if let Some(rw) = self.config.rewrite_hotkey {
+                                    format!(
+                                        "Fix hotkey is unbound. Press {} to rewrite text, or set a Fix hotkey in Settings → Hotkeys.",
+                                        rw.display_label()
+                                    )
+                                } else {
+                                    "Fix hotkey is unbound. Set one in Settings → Hotkeys, or use the Review Docs tab.".to_string()
+                                }
                             } else if is_standby {
-                                format!(
-                                    "Model is in standby (RAM/VRAM free). Press {} in any app to wake and fix automatically.",
-                                    self.config.hotkey.display_label()
-                                )
+                                if let Some(hk) = self.config.hotkey {
+                                    format!(
+                                        "Model is in standby (RAM/VRAM free). Press {} in any app to wake and fix automatically.",
+                                        hk.display_label()
+                                    )
+                                } else if let Some(rw) = self.config.rewrite_hotkey {
+                                    format!(
+                                        "Model is in standby (RAM/VRAM free). Press {} to wake and rewrite, or set a Fix hotkey in Settings → Hotkeys.",
+                                        rw.display_label()
+                                    )
+                                } else {
+                                    "Model is in standby (RAM/VRAM free) with Fix hotkey unbound. Click Turn On above or set a hotkey in Settings → Hotkeys.".to_string()
+                                }
                             } else if cached_model {
-                                format!(
-                                    "Click Turn On above (or Off in the header) to load the model, then press {} in any app.",
-                                    self.config.hotkey.display_label()
-                                )
+                                if let Some(hk) = self.config.hotkey {
+                                    format!(
+                                        "Click Turn On above (or Off in the header) to load the model, then press {} in any app.",
+                                        hk.display_label()
+                                    )
+                                } else if let Some(rw) = self.config.rewrite_hotkey {
+                                    format!(
+                                        "Click Turn On above (or Off in the header) to load the model, then press {} to rewrite — or set a Fix hotkey in Settings → Hotkeys.",
+                                        rw.display_label()
+                                    )
+                                } else {
+                                    "Click Turn On above (or Off in the header) to load the model, then use Review Docs or set a Fix hotkey in Settings → Hotkeys.".to_string()
+                                }
                             } else {
                                 "Download a model above to start fixing text — your word diff will appear here.".to_string()
                             };
@@ -3577,6 +3674,7 @@ impl KeyboardLlmApp {
                 }
             }
         });
+        cleared_history
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4145,29 +4243,40 @@ impl KeyboardLlmApp {
                 AppPhase::Loading | AppPhase::Fixing { .. } | AppPhase::Unloading
             );
             let fix_desc = "Fix selection or all";
+            let fix_secondary = if self.config.hotkey.is_some() {
+                Some("Unbind")
+            } else {
+                Some("Reset")
+            };
             match render_hotkey_row(
                 ui,
                 theme,
-                Some(self.config.hotkey.display_label()),
+                self.config.hotkey.map(|b| b.display_label()),
                 fix_desc,
                 self.recording_hotkey == Some(HotkeyTarget::Fix),
                 is_busy_hotkey,
-                (self.config.hotkey != HotkeyBinding::default()).then_some("Reset"),
-                "Change Hotkey",
+                fix_secondary,
+                "Set Hotkey",
             ) {
                 HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::Fix),
                 HotkeyRowAction::Secondary => {
-                    let def = HotkeyBinding::default();
-                    if let Some(conflict_name) = self.find_hotkey_conflict(HotkeyTarget::Fix, def) {
-                        self.state.lock().unwrap().error = Some(format!(
-                            "Cannot reset: {} is currently used by {conflict_name} hotkey",
-                            def.display_label()
-                        ));
+                    if self.config.hotkey.is_some() {
+                        self.unbind_hotkey(HotkeyTarget::Fix);
                     } else {
-                        self.config.hotkey = def;
-                        *self.shared_hotkey.lock().unwrap() = def;
-                        self.save_current_config();
-                        let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(def));
+                        let def = HotkeyBinding::default();
+                        if let Some(conflict_name) =
+                            self.find_hotkey_conflict(HotkeyTarget::Fix, def)
+                        {
+                            self.state.lock().unwrap().error = Some(format!(
+                                "Cannot reset: {} is currently used by {conflict_name} hotkey",
+                                def.display_label()
+                            ));
+                        } else {
+                            self.config.hotkey = Some(def);
+                            *self.shared_hotkey.lock().unwrap() = Some(def);
+                            self.save_current_config();
+                            let _ = self.ctrl_tx.send(CtrlCmd::UpdateHotkey(Some(def)));
+                        }
                     }
                 }
                 HotkeyRowAction::None => {}
@@ -4191,11 +4300,7 @@ impl KeyboardLlmApp {
                 "Set Hotkey",
             ) {
                 HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::TogglePower),
-                HotkeyRowAction::Secondary => {
-                    self.config.toggle_power_hotkey = None;
-                    self.save_current_config();
-                    let _ = self.ctrl_tx.send(CtrlCmd::UpdateTogglePowerHotkey(None));
-                }
+                HotkeyRowAction::Secondary => self.unbind_hotkey(HotkeyTarget::TogglePower),
                 HotkeyRowAction::None => {}
             }
 
@@ -4210,11 +4315,7 @@ impl KeyboardLlmApp {
                 "Set Hotkey",
             ) {
                 HotkeyRowAction::ToggleRecord => self.toggle_recording(HotkeyTarget::Rewrite),
-                HotkeyRowAction::Secondary => {
-                    self.config.rewrite_hotkey = None;
-                    self.save_current_config();
-                    let _ = self.ctrl_tx.send(CtrlCmd::UpdateRewriteHotkey(None));
-                }
+                HotkeyRowAction::Secondary => self.unbind_hotkey(HotkeyTarget::Rewrite),
                 HotkeyRowAction::None => {}
             }
 
@@ -5530,12 +5631,17 @@ impl eframe::App for KeyboardLlmApp {
             toggle_power_hotkey_revert,
             rewrite_hotkey_revert,
             wrong_words_sync,
-            fix_history,
+            fix_history_update,
             fix_history_version,
             open_last_fix_panel,
             open_settings_panel,
         ) = {
             let mut s = self.state.lock().unwrap();
+            let history_update = if s.fix_history_version != self.seen_history_version {
+                Some(s.fix_history.clone())
+            } else {
+                None
+            };
             (
                 s.phase.clone(),
                 s.error.clone(),
@@ -5547,13 +5653,14 @@ impl eframe::App for KeyboardLlmApp {
                 s.toggle_power_hotkey_revert.take(),
                 s.rewrite_hotkey_revert.take(),
                 s.wrong_words_sync.take(),
-                s.fix_history.clone(),
+                history_update,
                 s.fix_history_version,
                 std::mem::take(&mut s.open_last_fix_panel),
                 std::mem::take(&mut s.open_settings_panel),
             )
         };
-        if fix_history_version != self.seen_history_version {
+        if let Some(updated_history) = fix_history_update {
+            self.cached_fix_history = updated_history;
             self.seen_history_version = fix_history_version;
             self.history_index = 0;
         }
@@ -6154,21 +6261,29 @@ impl eframe::App for KeyboardLlmApp {
                         });
 
                         // 2c. Auto-Scaling Last Fix Diff Card
-                        self.render_last_fix_diff_card(
+                        let cached_history = std::mem::take(&mut self.cached_fix_history);
+                        let cleared_history = self.render_last_fix_diff_card(
                             ui,
                             ctx,
                             &theme,
-                            &fix_history,
+                            &cached_history,
                             is_on,
                             is_standby,
                             cached_size.is_some(),
                         );
+                        if cleared_history {
+                            ctx.request_repaint();
+                        } else {
+                            self.cached_fix_history = cached_history;
+                        }
 
                         // 2d. Minimal Bottom Footer
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                             ui.horizontal(|ui| {
-                                let fix_shortcut =
-                                    format!("Fix: {}", self.config.hotkey.display_label());
+                                let fix_shortcut = match self.config.hotkey {
+                                    Some(hk) => format!("Fix: {}", hk.display_label()),
+                                    None => "Fix: Unbound".to_string(),
+                                };
                                 if ui
                                     .add(
                                         egui::Button::new(text_regular(

@@ -29,6 +29,7 @@ static EventHotKeyRef g_diff_esc_hotkey_ref = NULL;
 
 void macos_diff_popup_dismiss(void);
 static void dismiss_diff_popup_on_main(void);
+static void destroy_diff_popup_on_main(void);
 static void rebuild_diff_popup_content_on_main(bool preserve_origin);
 static void step_diff_popup_page_on_main(int delta);
 
@@ -131,6 +132,7 @@ static void run_on_main_sync(dispatch_block_t block) {
 @interface LlmMainCallGate : NSObject {
 @public
     atomic_bool claimed;
+    atomic_int handoff; // 0 = pending, 1 = produced, 2 = caller timed out
 }
 @end
 
@@ -139,6 +141,7 @@ static void run_on_main_sync(dispatch_block_t block) {
     self = [super init];
     if (self) {
         atomic_init(&self->claimed, false);
+        atomic_init(&self->handoff, 0);
     }
     return self;
 }
@@ -370,7 +373,7 @@ void macos_hotkey_shutdown(void) {
     atomic_store(&g_hotkey_cb, NULL);
     atomic_store(&g_hotkey_user_data, NULL);
     run_on_main_async(^{
-        dismiss_diff_popup_on_main();
+        destroy_diff_popup_on_main();
         for (int i = 1; i <= 4; i++) {
             if (g_hotkey_refs[i] != NULL) {
                 UnregisterEventHotKey(g_hotkey_refs[i]);
@@ -465,17 +468,28 @@ int64_t macos_clipboard_change_count(void) {
 }
 
 char *macos_clipboard_read_text(void) {
+    LlmMainCallGate *handoff_gate = [[LlmMainCallGate alloc] init];
     __block char *res = NULL;
     run_on_main_with_timeout(800, ^{
         NSString *text = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        char *dup = NULL;
         if (text != nil) {
             const char *utf8 = [text UTF8String];
             if (utf8 != NULL) {
-                res = strdup(utf8);
+                dup = strdup(utf8);
             }
         }
+        res = dup;
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&handoff_gate->handoff, &expected, 1)) {
+            free(dup);
+            res = NULL;
+        }
     });
-    return res;
+    if (atomic_exchange(&handoff_gate->handoff, 2) == 1) {
+        return res;
+    }
+    return NULL;
 }
 
 bool macos_clipboard_write_text(const char *utf8) {
@@ -506,36 +520,48 @@ void macos_free_bytes(uint8_t *ptr) {
 }
 
 void *macos_clipboard_snapshot(void) {
+    LlmMainCallGate *handoff_gate = [[LlmMainCallGate alloc] init];
     __block void *snap = NULL;
     run_on_main_with_timeout(1200, ^{
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (pb == nil) {
-            return;
-        }
-        NSArray<NSPasteboardItem *> *items = [pb pasteboardItems];
-        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
-            [NSMutableArray arrayWithCapacity:items.count];
-        size_t totalBytes = 0;
-        const size_t maxBytes = 64u * 1024u * 1024u;
+        void *retained = NULL;
+        if (pb != nil) {
+            NSArray<NSPasteboardItem *> *items = [pb pasteboardItems];
+            NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapItems =
+                [NSMutableArray arrayWithCapacity:items.count];
+            size_t totalBytes = 0;
+            const size_t maxBytes = 64u * 1024u * 1024u;
 
-        for (NSPasteboardItem *item in items) {
-            NSMutableDictionary<NSPasteboardType, NSData *> *dict =
-                [NSMutableDictionary dictionary];
-            for (NSPasteboardType type in item.types) {
-                NSData *data = [item dataForType:type];
-                if (data != nil && data.length <= maxBytes && totalBytes <= maxBytes - data.length) {
-                    totalBytes += data.length;
-                    dict[type] = [data copy];
+            for (NSPasteboardItem *item in items) {
+                NSMutableDictionary<NSPasteboardType, NSData *> *dict =
+                    [NSMutableDictionary dictionary];
+                for (NSPasteboardType type in item.types) {
+                    NSData *data = [item dataForType:type];
+                    if (data != nil && data.length <= maxBytes && totalBytes <= maxBytes - data.length) {
+                        totalBytes += data.length;
+                        dict[type] = [data copy];
+                    }
+                }
+                if (dict.count > 0) {
+                    [snapItems addObject:dict];
                 }
             }
-            if (dict.count > 0) {
-                [snapItems addObject:dict];
-            }
-        }
 
-        snap = (void *)CFBridgingRetain([snapItems copy]);
+            retained = (void *)CFBridgingRetain([snapItems copy]);
+        }
+        snap = retained;
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&handoff_gate->handoff, &expected, 1)) {
+            if (retained != NULL) {
+                CFRelease(retained);
+            }
+            snap = NULL;
+        }
     });
-    return snap;
+    if (atomic_exchange(&handoff_gate->handoff, 2) == 1) {
+        return snap;
+    }
+    return NULL;
 }
 
 bool macos_clipboard_restore(void *snapshotPtr) {
@@ -597,26 +623,33 @@ uint8_t *macos_clipboard_read_type_bytes(
         if (uti == nil || uti.length == 0) {
             return NULL;
         }
+        LlmMainCallGate *handoff_gate = [[LlmMainCallGate alloc] init];
         __block uint8_t *res_buf = NULL;
         __block size_t res_len = 0;
-        bool completed = run_on_main_with_timeout(800, ^{
+        run_on_main_with_timeout(800, ^{
+            uint8_t *buf = NULL;
+            size_t len = 0;
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            if (pb == nil) {
-                return;
+            if (pb != nil) {
+                NSData *data = [pb dataForType:uti];
+                if (data != nil && data.length > 0 && data.length <= max_bytes) {
+                    buf = (uint8_t *)malloc(data.length);
+                    if (buf != NULL) {
+                        memcpy(buf, data.bytes, data.length);
+                        len = (size_t)data.length;
+                    }
+                }
             }
-            NSData *data = [pb dataForType:uti];
-            if (data == nil || data.length == 0 || data.length > max_bytes) {
-                return;
-            }
-            uint8_t *buf = (uint8_t *)malloc(data.length);
-            if (buf == NULL) {
-                return;
-            }
-            memcpy(buf, data.bytes, data.length);
             res_buf = buf;
-            res_len = (size_t)data.length;
+            res_len = len;
+            int expected = 0;
+            if (!atomic_compare_exchange_strong(&handoff_gate->handoff, &expected, 1)) {
+                free(buf);
+                res_buf = NULL;
+                res_len = 0;
+            }
         });
-        if (!completed) {
+        if (atomic_exchange(&handoff_gate->handoff, 2) != 1) {
             return NULL;
         }
         *out_len = res_len;
@@ -1238,6 +1271,7 @@ static void dismiss_diff_popup_on_main(void) {
     }
     if (g_diff_panel != nil) {
         [g_diff_panel orderOut:nil];
+        [g_diff_panel setContentView:[[NSView alloc] initWithFrame:NSZeroRect]];
     }
     g_diff_pages = nil;
     g_diff_page_index = 0;
@@ -1255,6 +1289,15 @@ static void dismiss_diff_popup_on_main(void) {
     g_diff_notice_tone = 0;
     g_diff_notice_title = nil;
     g_diff_notice_message = nil;
+}
+
+static void destroy_diff_popup_on_main(void) {
+    dismiss_diff_popup_on_main();
+    if (g_diff_panel != nil) {
+        [g_diff_panel close];
+        g_diff_panel = nil;
+    }
+    g_diff_target = nil;
 }
 
 @implementation LlmGrammarlyDiffPopupTarget

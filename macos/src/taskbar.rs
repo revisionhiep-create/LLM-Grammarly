@@ -84,17 +84,34 @@ fn format_tray_tip(
         }
         TaskbarProgress::Indeterminate if is_busy => "LLM Grammarly — Loading...".to_string(),
         _ if is_busy => "LLM Grammarly — Working...".to_string(),
-        _ if is_standby => format!("LLM Grammarly — Standby ({hotkey_label} to wake)"),
-        _ if is_on => format!("LLM Grammarly — On ({hotkey_label})"),
+        _ if is_standby => {
+            if hotkey_label.is_empty() {
+                "LLM Grammarly — Standby".to_string()
+            } else {
+                format!("LLM Grammarly — Standby ({hotkey_label} to wake)")
+            }
+        }
+        _ if is_on => {
+            if hotkey_label.is_empty() {
+                "LLM Grammarly — On".to_string()
+            } else {
+                format!("LLM Grammarly — On ({hotkey_label})")
+            }
+        }
         _ => "LLM Grammarly — Off".to_string(),
     }
 }
 
-extern "C" fn on_shell_cmd(cmd_id: u32, user_data: *mut c_void) {
-    if user_data.is_null() {
+static SHELL_CALLBACK: Mutex<Option<Arc<dyn Fn(ShellCommand) + Send + Sync>>> = Mutex::new(None);
+
+extern "C" fn on_shell_cmd(cmd_id: u32, _user_data: *mut c_void) {
+    let cb = SHELL_CALLBACK
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    let Some(cb) = cb else {
         return;
-    }
-    let cb = unsafe { &*(user_data as *const Arc<dyn Fn(ShellCommand) + Send + Sync>) };
+    };
     let cmd = match cmd_id {
         0 => ShellCommand::ToggleOnOff,
         1 => ShellCommand::ShowWindow,
@@ -139,7 +156,9 @@ impl ShellBridge {
             TaskbarProgress::None,
         );
         let tip_c = CString::new(tip.replace('\0', "")).unwrap_or_default();
-        let cb_ptr = Box::into_raw(Box::new(on_cmd)) as *mut c_void;
+        if let Ok(mut guard) = SHELL_CALLBACK.lock() {
+            *guard = Some(on_cmd);
+        }
 
         let ok = unsafe {
             macos_shell_install(
@@ -149,14 +168,12 @@ impl ShellBridge {
                 36,
                 tip_c.as_ptr(),
                 on_shell_cmd,
-                cb_ptr,
+                std::ptr::null_mut(),
             )
         };
         if !ok {
-            unsafe {
-                drop(Box::from_raw(
-                    cb_ptr as *mut Arc<dyn Fn(ShellCommand) + Send + Sync>,
-                ));
+            if let Ok(mut guard) = SHELL_CALLBACK.lock() {
+                *guard = None;
             }
             bail!("Failed to install macOS menu bar icon");
         }
@@ -289,6 +306,9 @@ impl ShellBridge {
     }
 
     pub fn shutdown(&self) {
+        if let Ok(mut guard) = SHELL_CALLBACK.lock() {
+            *guard = None;
+        }
         unsafe {
             macos_shell_shutdown();
         }
@@ -476,6 +496,14 @@ mod tests {
         assert_eq!(
             format_tray_tip(false, false, true, "Ctrl + Shift + G", TaskbarProgress::None),
             "LLM Grammarly — Standby (Ctrl + Shift + G to wake)"
+        );
+        assert_eq!(
+            format_tray_tip(true, false, false, "", TaskbarProgress::None),
+            "LLM Grammarly — On"
+        );
+        assert_eq!(
+            format_tray_tip(false, false, true, "", TaskbarProgress::None),
+            "LLM Grammarly — Standby"
         );
         assert_eq!(
             format_tray_tip(false, true, false, "Ctrl + Shift + G", TaskbarProgress::Indeterminate),

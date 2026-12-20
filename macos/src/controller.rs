@@ -88,7 +88,7 @@ pub struct SharedState {
     pub download_cancel: Option<Arc<AtomicBool>>,
     pub doc_review_cancel: Option<Arc<AtomicBool>>,
     pub picked_folder: Option<PathBuf>,
-    pub hotkey_revert: Option<HotkeyBinding>,
+    pub hotkey_revert: Option<Option<HotkeyBinding>>,
     pub toggle_power_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub rewrite_hotkey_revert: Option<Option<HotkeyBinding>>,
     pub wrong_words_sync: Option<bool>,
@@ -108,7 +108,7 @@ impl SharedState {
     }
 
     pub fn clear_fix_history(&mut self) {
-        self.fix_history.clear();
+        self.fix_history = VecDeque::new();
         self.fix_history_version = self.fix_history_version.wrapping_add(1);
     }
 }
@@ -143,7 +143,7 @@ pub enum CtrlCmd {
     TurnOff,
     DownloadModel(String, PathBuf, ComputeMode),
     CancelDownload,
-    UpdateHotkey(HotkeyBinding),
+    UpdateHotkey(Option<HotkeyBinding>),
     UpdateTogglePowerHotkey(Option<HotkeyBinding>),
     UpdateRewriteHotkey(Option<HotkeyBinding>),
     UpdateIdleUnload(u32),
@@ -177,6 +177,51 @@ fn should_disarm_hotkeys_for_download(phase: &AppPhase) -> bool {
     phase.is_armed()
 }
 
+fn format_hotkey_label(binding: Option<HotkeyBinding>) -> String {
+    binding.map(|b| b.display_label()).unwrap_or_default()
+}
+
+fn format_ready_notice(
+    backend_desc: &str,
+    fix_hotkey: Option<HotkeyBinding>,
+    rewrite_hotkey: Option<HotkeyBinding>,
+) -> String {
+    if let Some(hk) = fix_hotkey {
+        format!("{backend_desc} · Ready ({})", hk.display_label())
+    } else if let Some(rw) = rewrite_hotkey {
+        format!("{backend_desc} · Ready (Rewrite: {})", rw.display_label())
+    } else {
+        format!("{backend_desc} · Ready (Fix hotkey unbound)")
+    }
+}
+
+fn format_ready_notification(
+    fix_hotkey: Option<HotkeyBinding>,
+    rewrite_hotkey: Option<HotkeyBinding>,
+) -> String {
+    if let Some(hk) = fix_hotkey {
+        format!("Ready ({}) · Highlight text or fix all", hk.display_label())
+    } else if let Some(rw) = rewrite_hotkey {
+        format!(
+            "Ready (Rewrite: {}) · Fix hotkey unbound",
+            rw.display_label()
+        )
+    } else {
+        "Ready · Fix hotkey unbound (set one in Settings or use Review Docs)".to_string()
+    }
+}
+
+fn format_standby_notice(
+    fix_hotkey: Option<HotkeyBinding>,
+    rewrite_hotkey: Option<HotkeyBinding>,
+) -> String {
+    if fix_hotkey.is_some() || rewrite_hotkey.is_some() {
+        "Standby · Memory free (press hotkey to wake)".to_string()
+    } else {
+        "Standby · Memory free (Turn On in app to wake)".to_string()
+    }
+}
+
 pub fn controller_loop(
     rx: Receiver<CtrlCmd>,
     tx: Sender<CtrlCmd>,
@@ -184,7 +229,7 @@ pub fn controller_loop(
     shared_url: Arc<Mutex<String>>,
     shared_dir: Arc<Mutex<PathBuf>>,
     shared_compute_mode: Arc<Mutex<ComputeMode>>,
-    shared_hotkey: Arc<Mutex<HotkeyBinding>>,
+    shared_hotkey: Arc<Mutex<Option<HotkeyBinding>>>,
     initial_power_hotkey: Option<HotkeyBinding>,
     initial_rewrite_hotkey: Option<HotkeyBinding>,
     shared_fix_wrong_words: Arc<AtomicBool>,
@@ -437,9 +482,10 @@ pub fn controller_loop(
                                             s.phase = AppPhase::Standby;
                                             s.active_model_path = None;
                                             s.active_compute_mode = None;
-                                            s.notice =
-                                                "Standby · Memory free (press hotkey to wake)"
-                                                    .to_string();
+                                            s.notice = format_standby_notice(
+                                                registered_hotkey,
+                                                registered_rewrite_hotkey,
+                                            );
                                         }
                                         sync_shell(false, false, Some(TaskbarProgress::None));
                                     }
@@ -664,18 +710,27 @@ pub fn controller_loop(
                         Ok(()) => {
                             registered_hotkey = new_binding;
                             if let Some(sh) = shell.as_ref() {
-                                sh.set_hotkey_label(new_binding.display_label());
+                                sh.set_hotkey_label(format_hotkey_label(new_binding));
                             }
                             {
                                 let mut s = state.lock().unwrap();
                                 s.error = None;
-                                if let AppPhase::On { backend_desc }
-                                | AppPhase::Fixing { backend_desc } = &s.phase
-                                {
-                                    s.notice = format!(
-                                        "{backend_desc} · Ready ({})",
-                                        new_binding.display_label()
-                                    );
+                                match &s.phase {
+                                    AppPhase::On { backend_desc }
+                                    | AppPhase::Fixing { backend_desc } => {
+                                        s.notice = format_ready_notice(
+                                            backend_desc,
+                                            new_binding,
+                                            registered_rewrite_hotkey,
+                                        );
+                                    }
+                                    AppPhase::Standby => {
+                                        s.notice = format_standby_notice(
+                                            new_binding,
+                                            registered_rewrite_hotkey,
+                                        );
+                                    }
+                                    _ => {}
                                 }
                             }
                             sync_shell(is_on, is_busy, None);
@@ -688,15 +743,16 @@ pub fn controller_loop(
                                 s.error = Some(e.to_string());
                             }
                             if let Some(sh) = shell.as_ref() {
-                                sh.set_hotkey_label(registered_hotkey.display_label());
+                                sh.set_hotkey_label(format_hotkey_label(registered_hotkey));
                             }
                             sync_shell(is_on, is_busy, None);
                         }
                     }
                 } else {
                     registered_hotkey = new_binding;
+                    state.lock().unwrap().error = None;
                     if let Some(sh) = shell.as_ref() {
-                        sh.set_hotkey_label(new_binding.display_label());
+                        sh.set_hotkey_label(format_hotkey_label(new_binding));
                     }
                     sync_shell(false, is_busy, None);
                 }
@@ -723,7 +779,28 @@ pub fn controller_loop(
                     match hotkey.set_rewrite(next_binding) {
                         Ok(()) => {
                             registered_rewrite_hotkey = next_binding;
-                            state.lock().unwrap().error = None;
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.error = None;
+                                if registered_hotkey.is_none() {
+                                    match &s.phase {
+                                        AppPhase::On { backend_desc } => {
+                                            s.notice = format_ready_notice(
+                                                backend_desc,
+                                                registered_hotkey,
+                                                registered_rewrite_hotkey,
+                                            );
+                                        }
+                                        AppPhase::Standby => {
+                                            s.notice = format_standby_notice(
+                                                registered_hotkey,
+                                                registered_rewrite_hotkey,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             ctx.request_repaint();
                         }
                         Err(e) => {
@@ -857,9 +934,10 @@ pub fn controller_loop(
                                             if was_cancelled {
                                                 s.notice = "Download cancelled".to_string();
                                             } else {
-                                                s.notice = format!(
-                                                    "{backend_desc} · Ready ({})",
-                                                    active_hk.display_label()
+                                                s.notice = format_ready_notice(
+                                                    &backend_desc,
+                                                    active_hk,
+                                                    registered_rewrite_hotkey,
                                                 );
                                                 s.error = Some(msg);
                                             }
@@ -910,7 +988,7 @@ pub fn controller_loop(
                             shared_standby.store(false, Ordering::SeqCst);
                             last_activity = Instant::now();
                             if let Some(sh) = shell.as_ref() {
-                                sh.set_hotkey_label(active_hk.display_label());
+                                sh.set_hotkey_label(format_hotkey_label(active_hk));
                                 sh.set_standby(false);
                             }
                             let supports_wrong = model_path_supports_wrong_word_fix(&dest);
@@ -947,10 +1025,10 @@ pub fn controller_loop(
                                 } else {
                                     s.error = None;
                                 }
-                                s.notice = format!(
-                                    "{} · Ready ({})",
-                                    info.backend_desc,
-                                    active_hk.display_label()
+                                s.notice = format_ready_notice(
+                                    &info.backend_desc,
+                                    active_hk,
+                                    registered_rewrite_hotkey,
                                 );
                             }
                             sync_shell(true, false, Some(TaskbarProgress::None));
@@ -960,9 +1038,9 @@ pub fn controller_loop(
                                 if let Some(sh) = shell.as_ref() {
                                     sh.notify(
                                         "LLM Grammarly — On",
-                                        format!(
-                                            "Ready ({}) · Highlight text or fix all",
-                                            active_hk.display_label()
+                                        format_ready_notification(
+                                            active_hk,
+                                            registered_rewrite_hotkey,
                                         ),
                                         true,
                                     );
@@ -1597,6 +1675,46 @@ mod tests {
 
         s.clear_fix_history();
         assert!(s.fix_history.is_empty());
+        assert_eq!(s.fix_history.capacity(), 0);
         assert_eq!(s.fix_history_version, 21);
+    }
+
+    #[test]
+    fn hotkey_status_formatting_handles_bound_and_unbound_fix_hotkey() {
+        let fix = HotkeyBinding::default();
+        let rewrite = HotkeyBinding {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            vk: 0x52,
+        };
+
+        assert_eq!(format_hotkey_label(Some(fix)), fix.display_label());
+        assert_eq!(format_hotkey_label(None), "");
+
+        assert_eq!(
+            format_ready_notice("CPU", Some(fix), None),
+            format!("CPU · Ready ({})", fix.display_label())
+        );
+        assert_eq!(
+            format_ready_notice("CPU", None, Some(rewrite)),
+            format!("CPU · Ready (Rewrite: {})", rewrite.display_label())
+        );
+        assert_eq!(
+            format_ready_notice("CPU", None, None),
+            "CPU · Ready (Fix hotkey unbound)"
+        );
+
+        assert_eq!(
+            format_ready_notification(Some(fix), None),
+            format!("Ready ({}) · Highlight text or fix all", fix.display_label())
+        );
+        assert!(format_ready_notification(None, Some(rewrite)).contains(&rewrite.display_label()));
+        assert!(format_ready_notification(None, None).contains("Fix hotkey unbound"));
+
+        assert!(format_standby_notice(Some(fix), None).contains("press hotkey"));
+        assert!(format_standby_notice(None, Some(rewrite)).contains("press hotkey"));
+        assert!(format_standby_notice(None, None).contains("Turn On in app"));
     }
 }

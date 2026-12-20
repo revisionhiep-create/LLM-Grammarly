@@ -565,6 +565,12 @@ impl UiaCaretWorker {
     }
 }
 
+impl Drop for UiaCaretWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn spawn_popup_thread(
     pending_show: &Arc<Mutex<Option<ShowRequest>>>,
     on_expand: &Arc<dyn Fn() + Send + Sync>,
@@ -1395,53 +1401,64 @@ unsafe fn create_uia_client() -> Option<IUIAutomation> {
     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
 }
 
+unsafe fn read_and_destroy_bounding_rect_safearray(
+    sa: *mut windows::Win32::System::Com::SAFEARRAY,
+    src_rect: Option<&RECT>,
+) -> (Option<RECT>, windows::core::Result<()>) {
+    if sa.is_null() {
+        return (None, Ok(()));
+    }
+    let mut result = None;
+    let mut data_ptr: *mut c_void = null_mut();
+    if SafeArrayAccessData(sa, &mut data_ptr).is_ok() {
+        if !data_ptr.is_null() {
+            let valid_shape = (*sa).cDims == 1 && (*sa).cbElements == size_of::<f64>() as u32;
+            if valid_shape {
+                let len = (*sa).rgsabound[0].cElements as usize;
+                if len >= 4 {
+                    let ptr = data_ptr as *const f64;
+                    let l = std::ptr::read_unaligned(ptr.add(0));
+                    let t = std::ptr::read_unaligned(ptr.add(1));
+                    let w = std::ptr::read_unaligned(ptr.add(2));
+                    let h = std::ptr::read_unaligned(ptr.add(3));
+                    if l.is_finite()
+                        && t.is_finite()
+                        && w.is_finite()
+                        && h.is_finite()
+                        && l.abs() < 100_000.0
+                        && t.abs() < 100_000.0
+                        && (0.0..=1200.0).contains(&w)
+                        && h > 0.0
+                        && h < 280.0
+                    {
+                        let rc = RECT {
+                            left: l.round() as i32,
+                            top: t.round() as i32,
+                            right: (l + w).round() as i32,
+                            bottom: (t + h).round() as i32,
+                        };
+                        if rect_looks_plausible(&rc, src_rect) {
+                            result = Some(rc);
+                        }
+                    }
+                }
+            }
+        }
+        // Always pair SafeArrayAccessData with SafeArrayUnaccessData even when pvData is null
+        // (empty SAFEARRAY), otherwise SafeArrayDestroy fails with DISP_E_ARRAYISLOCKED and leaks.
+        let _ = SafeArrayUnaccessData(sa);
+    }
+    let destroy_res = SafeArrayDestroy(sa);
+    (result, destroy_res)
+}
+
 unsafe fn find_caret_via_uia_with(uia: &IUIAutomation, src_rect: Option<&RECT>) -> Option<RECT> {
     let focused = uia.GetFocusedElement().ok()?;
     let text_pat: IUIAutomationTextPattern2 = focused.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
     let mut is_active = BOOL::from(false);
     let caret_range = text_pat.GetCaretRange(&mut is_active).ok()?;
     let sa = caret_range.GetBoundingRectangles().ok()?;
-    if sa.is_null() {
-        return None;
-    }
-    let mut result = None;
-    let mut data_ptr: *mut c_void = null_mut();
-    if SafeArrayAccessData(sa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
-        let valid_shape = (*sa).cDims == 1 && (*sa).cbElements == size_of::<f64>() as u32;
-        if valid_shape {
-            let len = (*sa).rgsabound[0].cElements as usize;
-            if len >= 4 {
-                let ptr = data_ptr as *const f64;
-                let l = std::ptr::read_unaligned(ptr.add(0));
-                let t = std::ptr::read_unaligned(ptr.add(1));
-                let w = std::ptr::read_unaligned(ptr.add(2));
-                let h = std::ptr::read_unaligned(ptr.add(3));
-                if l.is_finite()
-                    && t.is_finite()
-                    && w.is_finite()
-                    && h.is_finite()
-                    && l.abs() < 100_000.0
-                    && t.abs() < 100_000.0
-                    && (0.0..=1200.0).contains(&w)
-                    && h > 0.0
-                    && h < 280.0
-                {
-                    let rc = RECT {
-                        left: l.round() as i32,
-                        top: t.round() as i32,
-                        right: (l + w).round() as i32,
-                        bottom: (t + h).round() as i32,
-                    };
-                    if rect_looks_plausible(&rc, src_rect) {
-                        result = Some(rc);
-                    }
-                }
-            }
-        }
-        let _ = SafeArrayUnaccessData(sa);
-    }
-    let _ = SafeArrayDestroy(sa);
-    result
+    read_and_destroy_bounding_rect_safearray(sa, src_rect).0
 }
 
 unsafe fn compute_popup_origin_with_caret(
@@ -1537,9 +1554,15 @@ unsafe fn hide_popup_cell(hwnd: HWND, state_cell: &RefCell<PopupState>) {
         state.visible = false;
         state.is_notice = false;
         state.notice_tone = PopupNoticeTone::Success;
-        state.notice_title.clear();
-        state.notice_body.clear();
-        state.original_text.clear();
+        state.notice_title = String::new();
+        state.notice_body = String::new();
+        state.original_text = String::new();
+        state.diff = CompactDiff {
+            pages: Vec::new(),
+            change_count: 0,
+            duration_ms: 0,
+        };
+        state.placed_runs = Vec::new();
         state.page_index = 0;
         state.remaining_ms = None;
         state.copied_until = None;
@@ -2493,6 +2516,17 @@ fn popup_thread_main(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+            if IsWindow(hwnd).as_bool() {
+                let leftover =
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RefCell<PopupState>;
+                if !leftover.is_null() {
+                    drop(Box::from_raw(leftover));
+                }
+            }
+        }
     }
 }
 
@@ -2847,5 +2881,97 @@ mod tests {
             diff_popup_header_left(4, "Ctrl+Z"),
             "4 fixes · Ctrl+Z to undo"
         );
+    }
+
+    #[test]
+    fn safearray_bounding_rect_unlocks_and_destroys_null_pvdata_without_leaking() {
+        use windows::Win32::System::Ole::SafeArrayCreateVector;
+        use windows::Win32::System::Variant::VT_R8;
+
+        unsafe {
+            // Regression test: an empty COM SAFEARRAY with pvData == NULL succeeds on
+            // SafeArrayAccessData (incrementing cLocks). Skipping SafeArrayUnaccessData caused
+            // SafeArrayDestroy to fail with DISP_E_ARRAYISLOCKED and permanently leak the array.
+            let sa_empty = SafeArrayCreateVector(VT_R8, 0, 0);
+            assert!(!sa_empty.is_null());
+            (*sa_empty).pvData = null_mut();
+            let (rect_empty, destroy_empty) =
+                read_and_destroy_bounding_rect_safearray(sa_empty, None);
+            assert!(rect_empty.is_none());
+            assert!(
+                destroy_empty.is_ok(),
+                "SafeArrayDestroy must succeed on null-pvData SAFEARRAY: {destroy_empty:?}"
+            );
+
+            // Valid 4-element bounding rect SAFEARRAY parses and destroys cleanly.
+            let sa_valid = SafeArrayCreateVector(VT_R8, 0, 4);
+            assert!(!sa_valid.is_null());
+            let mut ptr: *mut c_void = null_mut();
+            SafeArrayAccessData(sa_valid, &mut ptr).unwrap();
+            let vals: [f64; 4] = [100.0, 200.0, 12.0, 24.0];
+            std::ptr::copy_nonoverlapping(vals.as_ptr(), ptr as *mut f64, 4);
+            SafeArrayUnaccessData(sa_valid).unwrap();
+
+            let (rect_valid, destroy_valid) =
+                read_and_destroy_bounding_rect_safearray(sa_valid, None);
+            assert_eq!(
+                rect_valid,
+                Some(RECT {
+                    left: 100,
+                    top: 200,
+                    right: 112,
+                    bottom: 224,
+                })
+            );
+            assert!(
+                destroy_valid.is_ok(),
+                "SafeArrayDestroy must succeed on valid SAFEARRAY: {destroy_valid:?}"
+            );
+
+            // Null pointer is handled safely.
+            let (rect_null, destroy_null) =
+                read_and_destroy_bounding_rect_safearray(null_mut(), None);
+            assert!(rect_null.is_none());
+            assert!(destroy_null.is_ok());
+        }
+    }
+
+    #[test]
+    fn hide_popup_cell_releases_diff_and_notice_heap_buffers() {
+        let state_cell = RefCell::new(PopupState::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(|| {}),
+            Arc::new(UiaCaretWorker::new()),
+        ));
+        {
+            let mut st = state_cell.borrow_mut();
+            st.notice_title = "Long notice title".repeat(64);
+            st.notice_body = "Long notice body".repeat(128);
+            st.original_text = "Original paragraph text ".repeat(256);
+            st.diff = build_compact_diff_runs(
+                "This is a teh sample sentence with some erors.",
+                "This is a the sample sentence with some errors.",
+            );
+            st.placed_runs.push(PlacedRun {
+                rect: RECT::default(),
+                pill_rect: RECT::default(),
+                text: "errors".repeat(64),
+                kind: DiffSegmentKind::Insert,
+            });
+            assert!(st.original_text.capacity() > 0);
+            assert!(st.diff.pages.capacity() > 0);
+            assert!(st.placed_runs.capacity() > 0);
+        }
+
+        unsafe {
+            hide_popup_cell(HWND::default(), &state_cell);
+        }
+
+        let st = state_cell.borrow();
+        assert_eq!(st.notice_title.capacity(), 0);
+        assert_eq!(st.notice_body.capacity(), 0);
+        assert_eq!(st.original_text.capacity(), 0);
+        assert_eq!(st.diff.pages.capacity(), 0);
+        assert_eq!(st.placed_runs.capacity(), 0);
     }
 }

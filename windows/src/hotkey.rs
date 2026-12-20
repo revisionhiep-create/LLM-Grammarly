@@ -83,7 +83,7 @@ pub enum HotkeyEvent {
 
 enum HotkeyCmd {
     Enable {
-        binding: HotkeyBinding,
+        binding: Option<HotkeyBinding>,
         reply: Sender<Result<()>>,
     },
     Disable {
@@ -157,17 +157,21 @@ impl HotkeyController {
         }
     }
 
-    pub fn enable(&self, binding: HotkeyBinding) -> Result<()> {
-        if !binding.is_valid() {
-            bail!("Invalid hotkey binding: {}", binding.display_label());
+    pub fn enable(&self, binding: Option<HotkeyBinding>) -> Result<()> {
+        if let Some(b) = binding {
+            if !b.is_valid() {
+                bail!("Invalid hotkey binding: {}", b.display_label());
+            }
         }
         let (tx, rx) = mpsc::channel();
         self.cmd_tx
             .send(HotkeyCmd::Enable { binding, reply: tx })
             .map_err(|_| anyhow!("Hotkey thread stopped"))?;
         self.post_wake()?;
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|_| anyhow!("Timed out enabling {} hotkey", binding.display_label()))?
+        rx.recv_timeout(Duration::from_secs(3)).map_err(|_| match binding {
+            Some(b) => anyhow!("Timed out enabling {} hotkey", b.display_label()),
+            None => anyhow!("Timed out clearing Fix hotkey"),
+        })?
     }
 
     pub fn set_toggle_power(&self, binding: Option<HotkeyBinding>) -> Result<()> {
@@ -263,28 +267,36 @@ unsafe fn update_aux_hotkey(id: i32, name: &str, binding: Option<HotkeyBinding>)
 
 unsafe fn drain_hotkey_commands(
     cmd_rx: &mpsc::Receiver<HotkeyCmd>,
-    active_binding: &mut HotkeyBinding,
+    active_binding: &mut Option<HotkeyBinding>,
     active_rewrite_binding: &mut Option<HotkeyBinding>,
 ) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
             HotkeyCmd::Enable { binding, reply } => {
                 let _ = UnregisterHotKey(None, HOTKEY_FIX_ID);
-                let res = RegisterHotKey(None, HOTKEY_FIX_ID, build_modifiers(binding), binding.vk)
-                    .map(|()| {
-                        *active_binding = binding;
-                    })
-                    .map_err(|_| {
-                        anyhow!(
-                            "{} is already registered by another application",
-                            binding.display_label()
-                        )
-                    });
+                let res = match binding {
+                    Some(b) => RegisterHotKey(None, HOTKEY_FIX_ID, build_modifiers(b), b.vk)
+                        .map(|()| {
+                            *active_binding = Some(b);
+                        })
+                        .map_err(|_| {
+                            anyhow!(
+                                "{} is already registered by another application",
+                                b.display_label()
+                            )
+                        }),
+                    None => {
+                        *active_binding = None;
+                        Ok(())
+                    }
+                };
                 let _ = reply.send(res);
             }
             HotkeyCmd::Disable { reply } => {
                 let _ = UnregisterHotKey(None, HOTKEY_FIX_ID);
                 let _ = UnregisterHotKey(None, HOTKEY_REWRITE_ID);
+                *active_binding = None;
+                *active_rewrite_binding = None;
                 let _ = reply.send(());
             }
             HotkeyCmd::SetTogglePower { binding, reply } => {
@@ -329,7 +341,7 @@ fn hotkey_thread(
         let tid = GetCurrentThreadId();
         let _ = tid_tx.send(tid);
 
-        let mut active_binding = HotkeyBinding::default();
+        let mut active_binding: Option<HotkeyBinding> = None;
         let mut active_rewrite_binding: Option<HotkeyBinding> = None;
         if drain_hotkey_commands(&cmd_rx, &mut active_binding, &mut active_rewrite_binding) {
             return;
@@ -378,6 +390,13 @@ fn hotkey_thread(
                                 ));
                                 continue;
                             }
+                            let Some(binding) = (if is_rewrite {
+                                active_rewrite_binding
+                            } else {
+                                active_binding
+                            }) else {
+                                continue;
+                            };
                             if let Some(prev) = last_fix_trigger {
                                 if now.duration_since(prev) < Duration::from_millis(400) {
                                     continue;
@@ -392,11 +411,6 @@ fn hotkey_thread(
                             last_fix_trigger = Some(now);
 
                             let guard = InProgressGuard(Arc::clone(&in_progress));
-                            let binding = if is_rewrite {
-                                active_rewrite_binding.unwrap_or(active_binding)
-                            } else {
-                                active_binding
-                            };
                             let prompt_mode = if is_rewrite {
                                 PromptMode::RewriteClarity
                             } else if fix_wrong_words.load(Ordering::Relaxed)
@@ -1187,5 +1201,38 @@ mod tests {
         assert!(!should_fallback_to_select_all(true, "hi \u{FFFC}", true));
         assert!(should_restore_clipboard_on_fallback_miss(true));
         assert!(!should_restore_clipboard_on_fallback_miss(false));
+    }
+
+    #[test]
+    fn hotkey_controller_allows_unbound_fix_and_rejects_invalid_binding() {
+        let llm_arc = Arc::new(LlmHandle::spawn());
+        let mut hk = HotkeyController::spawn(
+            Arc::clone(&llm_arc),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        hk.enable(None).unwrap();
+        let invalid = HotkeyBinding {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0x41, // bare A
+        };
+        assert!(hk.enable(Some(invalid)).is_err());
+        hk.disable();
+        hk.shutdown();
+        drop(hk);
+
+        // Cleanly shut down the LLM worker thread.
+        let mut llm_owned = Arc::try_unwrap(llm_arc).ok().unwrap();
+        llm_owned.shutdown();
     }
 }
